@@ -3,3 +3,4 @@
 /pairing
 /.env
 *.crate
+/CICD.md

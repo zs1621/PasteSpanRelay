@@ -1,0 +1,84 @@
+name: deploy-relay
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-relay-production
+  cancel-in-progress: false
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+    env:
+      ECS_HOST: ${{ secrets.ECS_HOST }}
+      ECS_PORT: ${{ secrets.ECS_PORT }}
+      ECS_USER: ${{ secrets.ECS_USER }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: relay-musl
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Tests
+        run: cargo test --all-targets --locked
+      - name: Release build (static musl for Aliyun ECS)
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Check example config
+        run: ./target/x86_64-unknown-linux-musl/release/clipx-relay check-config --config config/relay.example.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clipx-relay-x86_64-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/clipx-relay
+      - name: Configure SSH
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.ECS_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "${{ secrets.ECS_HOST_KEY }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+      - name: Deploy binary to Aliyun ECS
+        run: |
+          set -euo pipefail
+          BIN=target/x86_64-unknown-linux-musl/release/clipx-relay
+          scp -P "$ECS_PORT" -i ~/.ssh/deploy_key \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o StrictHostKeyChecking=yes \
+            "$BIN" "$ECS_USER@$ECS_HOST:/opt/pastespan-relay/clipx-relay.new"
+          ssh -p "$ECS_PORT" -i ~/.ssh/deploy_key \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o StrictHostKeyChecking=yes \
+            "$ECS_USER@$ECS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          install -d -m 755 /opt/pastespan-relay
+          cd /opt/pastespan-relay
+          chown root:root clipx-relay.new
+          chmod 755 clipx-relay.new
+          ./clipx-relay.new check-config --config /etc/pastespan-relay/relay.toml
+          if [ -x clipx-relay ]; then cp -p clipx-relay clipx-relay.prev; fi
+          mv -f clipx-relay.new clipx-relay
+          systemctl restart pastespan-relay
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS --max-time 2 http://127.0.0.1:18082/healthz >/dev/null 2>&1; then ok=1; break; fi
+            sleep 0.5
+          done
+          if [ "$ok" != 1 ]; then
+            echo "relay health check failed; rolling back" >&2
+            journalctl -u pastespan-relay -n 80 --no-pager >&2 || true
+            if [ -x clipx-relay.prev ]; then cp -p clipx-relay.prev clipx-relay; systemctl restart pastespan-relay || true; fi
+            exit 1
+          fi
+          systemctl is-active --quiet pastespan-relay
+          curl -fsS http://127.0.0.1:18082/healthz
+          REMOTE

@@ -106,6 +106,13 @@ See [`config/relay.example.toml`](config/relay.example.toml).
 | `rooms[].id` | required | High-entropy room ID |
 | `rooms[].devices` | exactly 2 | Device name + `token_sha256` |
 
+## CI/CD
+
+`.github/workflows/deploy.yml` builds and tests the relay and deploys the static Linux binary over
+SSH when the repository deployment secrets are configured. Production hostnames, network details,
+deployment paths, and the local runbook are intentionally kept out of the repository in a local,
+gitignored `CICD.md`; no secrets or pairing files are committed.
+
 ## Protocol and health checks
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
