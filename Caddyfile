@@ -1,0 +1,8 @@
+{$CLIPX_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy relay:8080
+	# Do not write access logs: request URLs contain room ids and operational metadata.
+	log {
+		output discard
+	}
+}

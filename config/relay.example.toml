@@ -1,0 +1,24 @@
+# Example ClipX Relay configuration. Replace room ids and token hashes with output
+# from `clipx-relay gen-pair`; never put plaintext access tokens in this file.
+listen = "0.0.0.0:8080"
+
+heartbeat_interval_secs = 15
+heartbeat_timeout_secs = 45
+max_frame_bytes = 65536
+max_messages_per_second = 40
+rate_burst = 80
+max_outbound_queue = 64
+
+[[rooms]]
+# 256-bit room id (base64url without padding, 43 chars). Generate it, do not reuse examples.
+id = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+
+[[rooms.devices]]
+name = "device-a"
+# SHA-256 hex digest of device-a's random per-device access token.
+token_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[rooms.devices]]
+name = "device-b"
+# SHA-256 hex digest of device-b's random per-device access token.
+token_sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

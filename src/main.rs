@@ -1,0 +1,127 @@
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clipx_relay::config::Config;
+use clipx_relay::pair::generate_pair_with_listen;
+use clipx_relay::server::AppState;
+
+#[derive(Parser)]
+#[command(name = "clipx-relay", version, about = "ClipX binary WebSocket relay")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the relay.
+    Serve {
+        #[arg(long, default_value = "relay.toml")]
+        config: PathBuf,
+    },
+    /// Validate a relay configuration without starting the server.
+    CheckConfig {
+        #[arg(long, default_value = "relay.toml")]
+        config: PathBuf,
+    },
+    /// Generate relay.toml (token hashes only) and two pairing files with plaintext tokens.
+    GenPair {
+        #[arg(long)]
+        ws_url: String,
+        #[arg(long, default_value = ".")]
+        out_dir: PathBuf,
+        #[arg(long)]
+        force: bool,
+        /// Bind/listen address written to relay.toml (e.g. 127.0.0.1:18080 for local tests).
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .init();
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    match Cli::parse().command {
+        Command::CheckConfig { config } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            println!(
+                "config ok: {} room(s), listen={}",
+                cfg.rooms.len(),
+                cfg.listen
+            );
+            Ok(())
+        }
+        Command::GenPair {
+            ws_url,
+            out_dir,
+            force,
+            listen,
+        } => {
+            let generated = generate_pair_with_listen(&ws_url, &out_dir, force, listen)?;
+            println!(
+                "generated relay config: {}",
+                generated.relay_config_path.display()
+            );
+            println!("generated pairing A: {}", generated.device_a_path.display());
+            println!("generated pairing B: {}", generated.device_b_path.display());
+            println!("room id (also in pairing files): {}", generated.room_id);
+            println!("Keep both pairing files private; relay.toml contains only token hashes.");
+            Ok(())
+        }
+        Command::Serve { config } => {
+            let cfg = Config::load(&config).map_err(|e| e.to_string())?;
+            let listen = cfg.listen;
+            let listener = tokio::net::TcpListener::bind(listen)
+                .await
+                .map_err(|e| format!("bind {listen}: {e}"))?;
+            let (router, state) = clipx_relay::router(cfg);
+            spawn_reload(config, state);
+            tracing::info!(%listen, "clipx-relay listening");
+            axum::serve(listener, router)
+                .await
+                .map_err(|e| format!("server: {e}"))
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_reload(path: PathBuf, state: AppState) {
+    use tokio::signal::unix::{signal, SignalKind};
+    tokio::spawn(async move {
+        let Ok(mut hup) = signal(SignalKind::hangup()) else {
+            return;
+        };
+        while hup.recv().await.is_some() {
+            match Config::load(&path) {
+                Ok(cfg) => {
+                    state.replace_config(cfg);
+                    tracing::info!(path = %path.display(), "configuration reloaded");
+                }
+                Err(_) => {
+                    // Never print raw config/token material; only the path and a generic error.
+                    tracing::error!(path = %path.display(), "configuration reload rejected; keeping previous config");
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_reload(_path: PathBuf, _state: AppState) {}

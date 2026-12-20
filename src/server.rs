@@ -1,0 +1,514 @@
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Query, State};
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, Notify};
+use tokio::time::MissedTickBehavior;
+
+use crate::config::{constant_time_eq, hash_token, Config};
+
+const CLOSE_BINARY_ONLY: u16 = 1003;
+const CLOSE_POLICY: u16 = 1008;
+const CLOSE_TOO_BIG: u16 = 1009;
+const CLOSE_TRY_AGAIN: u16 = 1013;
+const CLOSE_GOING_AWAY: u16 = 1001;
+const CLOSE_REVOKED: u16 = 4001;
+const CLOSE_ROOM_FULL: u16 = 4003;
+const CLOSE_DUPLICATE_DEVICE: u16 = 4009;
+
+#[derive(Clone)]
+pub struct AppState {
+    config: Arc<RwLock<Config>>,
+    rooms: Arc<Mutex<HashMap<String, RoomRuntime>>>,
+    next_conn_id: Arc<AtomicU64>,
+}
+
+impl AppState {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            rooms: Arc::new(Mutex::new(HashMap::new())),
+            next_conn_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Replace the live configuration after validation (used by SIGHUP reload) and close
+    /// any active connection whose device credential is no longer present.
+    pub fn replace_config(&self, config: Config) {
+        *self.config.write().expect("config lock poisoned") = config;
+        self.revoke_removed_credentials();
+    }
+
+    fn revoke_removed_credentials(&self) {
+        let revoked: Vec<Arc<Notify>> = {
+            let config = self.config.read().expect("config lock poisoned");
+            let mut rooms = self.rooms.lock().expect("rooms lock poisoned");
+            let mut revoked = Vec::new();
+            for (room_id, runtime) in rooms.iter_mut() {
+                match config.find_room(room_id) {
+                    Some(room) => {
+                        runtime.active.retain(|conn| {
+                            let keep = room
+                                .devices
+                                .get(conn.device_idx)
+                                .is_some_and(|d| d.token_sha256 == conn.token_digest);
+                            if !keep {
+                                revoked.push(conn.kill.clone());
+                            }
+                            keep
+                        });
+                    }
+                    None => revoked.extend(runtime.active.drain(..).map(|conn| conn.kill)),
+                }
+            }
+            rooms.retain(|_, r| !r.active.is_empty());
+            revoked
+        };
+        for notify in revoked {
+            // Each Notify belongs to one connection task; notify_one stores a permit if the
+            // task is briefly between select iterations.
+            notify.notify_one();
+        }
+    }
+
+    pub fn room_count(&self) -> usize {
+        self.rooms.lock().map(|r| r.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Default)]
+struct RoomRuntime {
+    active: Vec<ActiveConnection>,
+}
+
+struct ActiveConnection {
+    conn_id: u64,
+    device_idx: usize,
+    token_digest: String,
+    tx: mpsc::Sender<Vec<u8>>,
+    kill: Arc<Notify>,
+}
+
+struct Auth {
+    room_id: String,
+    device_idx: usize,
+    token_digest: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WsQuery {
+    room: String,
+}
+
+pub fn router(config: Config) -> (Router, AppState) {
+    let state = AppState::new(config);
+    let router = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/ws", get(ws_handler))
+        .fallback(not_found)
+        .with_state(state.clone());
+    (router, state)
+}
+
+pub async fn serve(listener: tokio::net::TcpListener, config: Config) -> std::io::Result<()> {
+    let (router, _state) = router(config);
+    axum::serve(listener, router).await
+}
+
+pub async fn serve_with_state(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    handle: impl FnOnce(AppState),
+) -> std::io::Result<()> {
+    let (router, state) = router(config);
+    handle(state);
+    axum::serve(listener, router).await
+}
+
+async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "clipx-relay",
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+async fn not_found() -> impl IntoResponse {
+    (StatusCode::NOT_FOUND, "not found")
+}
+
+async fn ws_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let auth = match authenticate(&state, &headers, &query.room) {
+        Some(auth) => auth,
+        None => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
+    };
+    let max_frame_bytes = state
+        .config
+        .read()
+        .expect("config lock poisoned")
+        .max_frame_bytes;
+    ws.max_message_size(max_frame_bytes)
+        .max_frame_size(max_frame_bytes)
+        .on_upgrade(move |socket| handle_socket(socket, state, auth))
+}
+
+fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<Auth> {
+    if !crate::config::valid_room_id(room_id) {
+        return None;
+    }
+    let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = header.strip_prefix("Bearer ")?;
+    if token.len() < 16 || token.len() > 256 {
+        return None;
+    }
+    let digest = hash_token(token);
+    let config = state.config.read().ok()?;
+    let room = config.find_room(room_id)?;
+    let device_idx = room
+        .devices
+        .iter()
+        .enumerate()
+        .find(|(_, d)| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))?
+        .0;
+    Some(Auth {
+        room_id: room.id.clone(),
+        device_idx,
+        token_digest: digest,
+    })
+}
+
+async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth) {
+    let (limits, max_outbound) = {
+        let cfg = state.config.read().expect("config lock poisoned");
+        (
+            Limits {
+                max_frame_bytes: cfg.max_frame_bytes,
+                max_messages_per_second: cfg.max_messages_per_second,
+                rate_burst: cfg.rate_burst,
+                heartbeat_interval: Duration::from_secs(cfg.heartbeat_interval_secs),
+                heartbeat_timeout: Duration::from_secs(cfg.heartbeat_timeout_secs),
+            },
+            cfg.max_outbound_queue,
+        )
+    };
+
+    let (mut sink, mut stream) = socket.split();
+    let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(max_outbound);
+    let kill = Arc::new(Notify::new());
+    // Keep a sender alive in this task so removing the room entry during credential revocation
+    // does not make `rx.recv()` resolve to `None` before the kill notification sends close 4001.
+    let _tx_keepalive = tx.clone();
+
+    if let Err(close) = register_connection(&state, &auth, conn_id, tx, kill.clone()) {
+        let _ = send_close(&mut sink, close.0, close.1).await;
+        return;
+    }
+
+    let mut last_seen = Instant::now();
+    let mut bucket = TokenBucket::new(limits.max_messages_per_second, limits.rate_burst);
+    let mut heartbeat = tokio::time::interval(limits.heartbeat_interval);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+
+    let mut close: Option<(u16, &'static str)> = None;
+    loop {
+        tokio::select! {
+            biased;
+            incoming = stream.next() => {
+                let Some(incoming) = incoming else { break; };
+                let Ok(message) = incoming else { break; };
+                match message {
+                    Message::Binary(bytes) => {
+                        if bytes.len() > limits.max_frame_bytes {
+                            close = Some((CLOSE_TOO_BIG, "frame too large"));
+                            break;
+                        }
+                        if !bucket.allow(Instant::now()) {
+                            close = Some((CLOSE_POLICY, "rate limit exceeded"));
+                            break;
+                        }
+                        last_seen = Instant::now();
+                        if let Some(peer_tx) = peer_sender(&state, &auth.room_id, conn_id) {
+                            if peer_tx.try_send(bytes.to_vec()).is_err() {
+                                close = Some((CLOSE_TRY_AGAIN, "peer queue full"));
+                                break;
+                            }
+                        }
+                    }
+                    Message::Text(_) => {
+                        close = Some((CLOSE_BINARY_ONLY, "binary frames only"));
+                        break;
+                    }
+                    Message::Ping(payload) => {
+                        last_seen = Instant::now();
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {
+                        last_seen = Instant::now();
+                    }
+                    Message::Close(_) => break,
+                }
+            }
+            outbound = rx.recv() => {
+                match outbound {
+                    Some(bytes) => {
+                        if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            _ = heartbeat.tick() => {
+                if last_seen.elapsed() >= limits.heartbeat_timeout {
+                    close = Some((CLOSE_GOING_AWAY, "heartbeat timeout"));
+                    break;
+                }
+                if sink.send(Message::Ping(Vec::<u8>::new().into())).await.is_err() {
+                    break;
+                }
+            }
+            _ = kill.notified() => {
+                close = Some((CLOSE_REVOKED, "credential revoked"));
+                break;
+            }
+        }
+    }
+
+    unregister_connection(&state, &auth.room_id, conn_id);
+    if let Some((code, reason)) = close {
+        let _ = send_close(&mut sink, code, reason).await;
+    }
+}
+
+fn register_connection(
+    state: &AppState,
+    auth: &Auth,
+    conn_id: u64,
+    tx: mpsc::Sender<Vec<u8>>,
+    kill: Arc<Notify>,
+) -> Result<(), (u16, &'static str)> {
+    let configured = state
+        .config
+        .read()
+        .map(|cfg| {
+            cfg.find_room(&auth.room_id).is_some_and(|room| {
+                room.devices.get(auth.device_idx).is_some_and(|device| {
+                    constant_time_eq(device.token_sha256.as_bytes(), auth.token_digest.as_bytes())
+                })
+            })
+        })
+        .unwrap_or(false);
+    if !configured {
+        return Err((CLOSE_POLICY, "device credential not configured"));
+    }
+    let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
+    let room = rooms.entry(auth.room_id.clone()).or_default();
+    if room.active.iter().any(|c| c.device_idx == auth.device_idx) {
+        return Err((CLOSE_DUPLICATE_DEVICE, "device already connected"));
+    }
+    if room.active.len() >= 2 {
+        return Err((CLOSE_ROOM_FULL, "room full"));
+    }
+    room.active.push(ActiveConnection {
+        conn_id,
+        device_idx: auth.device_idx,
+        token_digest: auth.token_digest.clone(),
+        tx,
+        kill,
+    });
+    Ok(())
+}
+
+fn unregister_connection(state: &AppState, room_id: &str, conn_id: u64) {
+    let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
+    if let Some(room) = rooms.get_mut(room_id) {
+        room.active.retain(|c| c.conn_id != conn_id);
+        if room.active.is_empty() {
+            rooms.remove(room_id);
+        }
+    }
+}
+
+fn peer_sender(state: &AppState, room_id: &str, conn_id: u64) -> Option<mpsc::Sender<Vec<u8>>> {
+    let rooms = state.rooms.lock().ok()?;
+    let room = rooms.get(room_id)?;
+    room.active
+        .iter()
+        .find(|c| c.conn_id != conn_id)
+        .map(|c| c.tx.clone())
+}
+
+async fn send_close(
+    sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: u16,
+    reason: &'static str,
+) -> Result<(), axum::Error> {
+    sink.send(Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    })))
+    .await
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    max_frame_bytes: usize,
+    max_messages_per_second: u32,
+    rate_burst: u32,
+    heartbeat_interval: Duration,
+    heartbeat_timeout: Duration,
+}
+
+struct TokenBucket {
+    rate_per_sec: f64,
+    capacity: f64,
+    tokens: f64,
+    last: Instant,
+}
+
+impl TokenBucket {
+    fn new(rate_per_sec: u32, burst: u32) -> Self {
+        Self {
+            rate_per_sec: rate_per_sec as f64,
+            capacity: burst as f64,
+            tokens: burst as f64,
+            last: Instant::now(),
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        self.last = now;
+        self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn token_bucket_refills_and_caps() {
+        let mut b = TokenBucket::new(10, 2);
+        let t0 = Instant::now();
+        assert!(b.allow(t0));
+        assert!(b.allow(t0));
+        assert!(!b.allow(t0));
+        assert!(b.allow(t0 + Duration::from_millis(120)));
+        assert!(!b.allow(t0 + Duration::from_millis(120)));
+        assert!(b.allow(t0 + Duration::from_secs(10)));
+        assert!(b.allow(t0 + Duration::from_secs(10)));
+        assert!(!b.allow(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn registration_enforces_two_devices_and_unique_device_slots() {
+        let config = Config {
+            rooms: vec![crate::config::RoomConfig {
+                id: "r".repeat(43),
+                devices: vec![
+                    crate::config::DeviceConfig {
+                        name: "a".into(),
+                        token_sha256: "0".repeat(64),
+                    },
+                    crate::config::DeviceConfig {
+                        name: "b".into(),
+                        token_sha256: "1".repeat(64),
+                    },
+                ],
+            }],
+            ..Config::default()
+        };
+        let state = AppState::new(config.clone());
+        let room_id = "r".repeat(43);
+        let (tx1, _rx1) = mpsc::channel(2);
+        let (tx2, _rx2) = mpsc::channel(2);
+        let (tx3, _rx3) = mpsc::channel(2);
+        let auth0 = Auth {
+            room_id: room_id.clone(),
+            device_idx: 0,
+            token_digest: "0".repeat(64),
+        };
+        let auth1 = Auth {
+            room_id: room_id.clone(),
+            device_idx: 1,
+            token_digest: "1".repeat(64),
+        };
+        let bad = Auth {
+            room_id: "x".repeat(43),
+            device_idx: 0,
+            token_digest: "0".repeat(64),
+        };
+        register_connection(&state, &auth0, 1, tx1, Arc::new(Notify::new())).unwrap();
+        assert!(
+            register_connection(&state, &auth0, 2, tx2.clone(), Arc::new(Notify::new())).is_err()
+        );
+        register_connection(&state, &auth1, 3, tx2, Arc::new(Notify::new())).unwrap();
+        assert!(register_connection(&state, &bad, 4, tx3, Arc::new(Notify::new())).is_err());
+        unregister_connection(&state, &room_id, 1);
+        assert_eq!(state.room_count(), 1);
+        unregister_connection(&state, &room_id, 3);
+        assert_eq!(state.room_count(), 0);
+
+        // Directly test the room-capacity guard (production config validation limits rooms to 2
+        // devices, so this guard is defense-in-depth against future config changes).
+        let mut expanded = config;
+        expanded.rooms[0].devices.push(crate::config::DeviceConfig {
+            name: "c".into(),
+            token_sha256: "2".repeat(64),
+        });
+        let state3 = AppState::new(expanded);
+        let (ta, _ra) = mpsc::channel(2);
+        let (tb, _rb) = mpsc::channel(2);
+        let (tc, _rc) = mpsc::channel(2);
+        let a0 = Auth {
+            room_id: room_id.clone(),
+            device_idx: 0,
+            token_digest: "0".repeat(64),
+        };
+        let a1 = Auth {
+            room_id: room_id.clone(),
+            device_idx: 1,
+            token_digest: "1".repeat(64),
+        };
+        let a2 = Auth {
+            room_id: room_id.clone(),
+            device_idx: 2,
+            token_digest: "2".repeat(64),
+        };
+        register_connection(&state3, &a0, 10, ta, Arc::new(Notify::new())).unwrap();
+        register_connection(&state3, &a1, 11, tb, Arc::new(Notify::new())).unwrap();
+        assert_eq!(
+            register_connection(&state3, &a2, 12, tc, Arc::new(Notify::new()))
+                .err()
+                .unwrap()
+                .0,
+            CLOSE_ROOM_FULL
+        );
+        let _ = thread::yield_now();
+    }
+}
