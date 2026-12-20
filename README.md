@@ -50,6 +50,26 @@ This writes:
 Keep the two device files private; copy one to each device. The command refuses to overwrite
 existing files unless `--force` is passed.
 
+### Multi-device rooms (v2 routed)
+
+To put more than two devices in one room, pass `--devices` with 2–32 unique names and use the
+`/v2/ws` endpoint:
+
+```sh
+./target/release/clipx-relay gen-pair \
+  --ws-url wss://relay.example.com/v2/ws \
+  --devices mac,windows,android \
+  --out-dir ./pairing
+```
+
+This writes `relay.toml` plus `device-mac.toml`, `device-windows.toml`, and
+`device-android.toml`. Each pairing file has `protocol_version = 2`, its own token, and the full
+`devices` roster. Every device derives its Noise XX role per peer by comparing device names
+(smaller name initiates), runs an independent Noise XX session/pin per peer, and asks the user
+to confirm each peer's fingerprint separately. The relay routes each encrypted frame only to
+the addressed peer and sends small online/offline presence frames; it remains storage-free and
+never reads payloads. Legacy v1 two-device rooms and `/v1/ws` continue to work unchanged.
+
 Validate and run locally:
 
 ```sh
@@ -104,7 +124,7 @@ See [`config/relay.example.toml`](config/relay.example.toml).
 | `rate_burst` | `80` | Token-bucket burst |
 | `max_outbound_queue` | `64` | Per-connection queued frames |
 | `rooms[].id` | required | High-entropy room ID |
-| `rooms[].devices` | exactly 2 | Device name + `token_sha256` |
+| `rooms[].devices` | 2–32 | Device name + `token_sha256` |
 
 ## CI/CD
 
@@ -115,7 +135,7 @@ gitignored `CICD.md`; no secrets or pairing files are committed.
 
 ## Protocol and health checks
 
-See [`docs/PROTOCOL.md`](docs/PROTOCOL.md).
+See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (v1 legacy and v2 routed multi-device framing, pairing files, presence and close codes).
 
 - `GET /healthz` → `200` JSON `{"status":"ok","service":"clipx-relay","version":"0.1.0"}`.
 - The Docker image and Compose service include a `curl` health check.

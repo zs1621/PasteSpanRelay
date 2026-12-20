@@ -354,3 +354,167 @@ async fn token_revocation_closes_active_connection_and_keeps_peer() {
     assert_eq!(msg, Message::Binary(vec![42].into()));
     task.abort();
 }
+
+const TOKEN_C: &str = "test-token-device-c-0123456789abcdef";
+
+fn config_three_devices() -> Config {
+    let mut c = config_with(1024, 100, 100, 1000, 2000);
+    c.rooms[0].devices.push(DeviceConfig {
+        name: "device-c".into(),
+        token_sha256: hash_token(TOKEN_C),
+    });
+    c.validate().unwrap();
+    c
+}
+
+async fn connect_path(
+    addr: SocketAddr,
+    token: &str,
+    path: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    tokio_tungstenite::tungstenite::Error,
+> {
+    let url = format!("ws://{addr}/{path}?room={}", room_id());
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _response) = tokio_tungstenite::connect_async(request).await?;
+    Ok(ws)
+}
+
+fn v2_frame(kind: u8, sender: &str, target: &str, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PSV2");
+    out.push(2);
+    out.push(kind);
+    out.extend_from_slice(&(sender.len() as u16).to_be_bytes());
+    out.extend_from_slice(sender.as_bytes());
+    out.extend_from_slice(&(target.len() as u16).to_be_bytes());
+    out.extend_from_slice(target.as_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn parse_v2_presence(frame: &[u8]) -> Option<(u8, String)> {
+    if frame.len() < 13 || &frame[0..4] != b"PSV2" || frame[4] != 2 || frame[5] != 3 {
+        return None;
+    }
+    let sl = u16::from_be_bytes([frame[6], frame[7]]) as usize;
+    let mut off = 8 + sl;
+    let tl = u16::from_be_bytes([frame[off], frame[off + 1]]) as usize;
+    off += 2 + tl;
+    let payload = &frame[off..];
+    if payload.is_empty() {
+        return None;
+    }
+    Some((
+        payload[0],
+        String::from_utf8_lossy(&payload[1..]).into_owned(),
+    ))
+}
+
+async fn drain_frames(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_millis(80), ws.next()).await {
+            Ok(Some(Ok(Message::Binary(data)))) => out.push(data.to_vec()),
+            Ok(Some(Ok(Message::Ping(p)))) => {
+                let _ = ws.send(Message::Pong(p)).await;
+            }
+            Ok(Some(Ok(_))) => {}
+            _ => break,
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn v2_presence_and_targeted_routing_among_three_devices() {
+    let (addr, _state, task) = start(config_three_devices()).await;
+    let mut a = connect_path(addr, TOKEN_A, "v2/ws").await.unwrap();
+    let mut b = connect_path(addr, TOKEN_B, "v2/ws").await.unwrap();
+    let mut c = connect_path(addr, TOKEN_C, "v2/ws").await.unwrap();
+
+    let fa = drain_frames(&mut a).await;
+    let fb = drain_frames(&mut b).await;
+    let fc = drain_frames(&mut c).await;
+    let pa: Vec<_> = fa.iter().filter_map(|f| parse_v2_presence(f)).collect();
+    let pb: Vec<_> = fb.iter().filter_map(|f| parse_v2_presence(f)).collect();
+    let pc: Vec<_> = fc.iter().filter_map(|f| parse_v2_presence(f)).collect();
+    assert!(pa.contains(&(1, "device-b".into())));
+    assert!(pa.contains(&(1, "device-c".into())));
+    assert!(pb.contains(&(1, "device-a".into())));
+    assert!(pb.contains(&(1, "device-c".into())));
+    assert!(pc.contains(&(1, "device-a".into())));
+    assert!(pc.contains(&(1, "device-b".into())));
+
+    // A -> B is delivered only to B, never broadcast to C.
+    let frame_ab = v2_frame(2, "device-a", "device-b", b"secret-for-b");
+    a.send(Message::Binary(frame_ab.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), b.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(frame_ab.into()));
+    let leaked = tokio::time::timeout(Duration::from_millis(120), c.next()).await;
+    assert!(leaked.is_err(), "targeted v2 frame must not reach C");
+
+    // C -> B also works.
+    let frame_cb = v2_frame(1, "device-c", "device-b", b"hello-b");
+    c.send(Message::Binary(frame_cb.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), b.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(frame_cb.into()));
+
+    // Spoofing another device in the header closes the sender with 1008.
+    let spoof = v2_frame(2, "device-c", "device-b", b"spoof");
+    a.send(Message::Binary(spoof.into())).await.unwrap();
+    expect_close(&mut a, 1008).await;
+
+    // B and C are still both registered; disconnect B and check offline presence at C.
+    let _ = drain_frames(&mut b).await;
+    let _ = drain_frames(&mut c).await;
+    b.close(None).await.unwrap();
+    let fc = drain_frames(&mut c).await;
+    let pc: Vec<_> = fc.iter().filter_map(|f| parse_v2_presence(f)).collect();
+    assert!(
+        pc.contains(&(2, "device-b".into())),
+        "expected offline presence for device-b, got {pc:?}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn v2_rejects_v1_client_on_multi_device_room() {
+    let (addr, _state, task) = start(config_three_devices()).await;
+    let mut v1 = connect(addr, TOKEN_A).await.unwrap();
+    expect_close(&mut v1, 1008).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn v2_offline_target_frames_are_dropped_not_stored() {
+    let (addr, _state, task) = start(config_three_devices()).await;
+    let mut a = connect_path(addr, TOKEN_A, "v2/ws").await.unwrap();
+    let mut b = connect_path(addr, TOKEN_B, "v2/ws").await.unwrap();
+    let _ = drain_frames(&mut a).await;
+    let _ = drain_frames(&mut b).await;
+    // C is offline; A sends to C and B should not receive it.
+    let frame = v2_frame(2, "device-a", "device-c", b"offline-drop");
+    a.send(Message::Binary(frame.into())).await.unwrap();
+    let leaked = tokio::time::timeout(Duration::from_millis(150), b.next()).await;
+    assert!(leaked.is_err());
+    task.abort();
+}

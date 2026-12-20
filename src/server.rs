@@ -24,6 +24,21 @@ const CLOSE_REVOKED: u16 = 4001;
 const CLOSE_ROOM_FULL: u16 = 4003;
 const CLOSE_DUPLICATE_DEVICE: u16 = 4009;
 
+const V2_MAGIC: &[u8; 4] = b"PSV2";
+const V2_VERSION: u8 = 2;
+const V2_KIND_HANDSHAKE: u8 = 1;
+const V2_KIND_TRANSPORT: u8 = 2;
+const V2_KIND_PRESENCE: u8 = 3;
+const V2_MAX_DEVICE_NAME_BYTES: usize = 64;
+const PRESENCE_ONLINE: u8 = 1;
+const PRESENCE_OFFLINE: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointMode {
+    V1,
+    V2,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     config: Arc<RwLock<Config>>,
@@ -92,7 +107,9 @@ struct RoomRuntime {
 struct ActiveConnection {
     conn_id: u64,
     device_idx: usize,
+    device_name: String,
     token_digest: String,
+    mode: EndpointMode,
     tx: mpsc::Sender<Vec<u8>>,
     kill: Arc<Notify>,
 }
@@ -100,6 +117,7 @@ struct ActiveConnection {
 struct Auth {
     room_id: String,
     device_idx: usize,
+    device_name: String,
     token_digest: String,
 }
 
@@ -112,7 +130,8 @@ pub fn router(config: Config) -> (Router, AppState) {
     let state = AppState::new(config);
     let router = Router::new()
         .route("/healthz", get(healthz))
-        .route("/v1/ws", get(ws_handler))
+        .route("/v1/ws", get(ws_handler_v1))
+        .route("/v2/ws", get(ws_handler_v2))
         .fallback(not_found)
         .with_state(state.clone());
     (router, state)
@@ -145,11 +164,30 @@ async fn not_found() -> impl IntoResponse {
     (StatusCode::NOT_FOUND, "not found")
 }
 
-async fn ws_handler(
+async fn ws_handler_v1(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
+) -> Response {
+    ws_handler(state, headers, query, ws, EndpointMode::V1).await
+}
+
+async fn ws_handler_v2(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws_handler(state, headers, query, ws, EndpointMode::V2).await
+}
+
+async fn ws_handler(
+    state: AppState,
+    headers: HeaderMap,
+    query: WsQuery,
+    ws: WebSocketUpgrade,
+    mode: EndpointMode,
 ) -> Response {
     let auth = match authenticate(&state, &headers, &query.room) {
         Some(auth) => auth,
@@ -162,7 +200,7 @@ async fn ws_handler(
         .max_frame_bytes;
     ws.max_message_size(max_frame_bytes)
         .max_frame_size(max_frame_bytes)
-        .on_upgrade(move |socket| handle_socket(socket, state, auth))
+        .on_upgrade(move |socket| handle_socket(socket, state, auth, mode))
 }
 
 fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<Auth> {
@@ -177,20 +215,21 @@ fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<
     let digest = hash_token(token);
     let config = state.config.read().ok()?;
     let room = config.find_room(room_id)?;
-    let device_idx = room
+    let (device_idx, device_name) = room
         .devices
         .iter()
         .enumerate()
-        .find(|(_, d)| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))?
-        .0;
+        .find(|(_, d)| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))
+        .map(|(idx, device)| (idx, device.name.clone()))?;
     Some(Auth {
         room_id: room.id.clone(),
         device_idx,
+        device_name,
         token_digest: digest,
     })
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth) {
+async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mode: EndpointMode) {
     let (limits, max_outbound) = {
         let cfg = state.config.read().expect("config lock poisoned");
         (
@@ -213,7 +252,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth) {
     // does not make `rx.recv()` resolve to `None` before the kill notification sends close 4001.
     let _tx_keepalive = tx.clone();
 
-    if let Err(close) = register_connection(&state, &auth, conn_id, tx, kill.clone()) {
+    if let Err(close) = register_connection(&state, &auth, conn_id, tx, kill.clone(), mode) {
         let _ = send_close(&mut sink, close.0, close.1).await;
         return;
     }
@@ -242,11 +281,26 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth) {
                             break;
                         }
                         last_seen = Instant::now();
-                        if let Some(peer_tx) = peer_sender(&state, &auth.room_id, conn_id) {
-                            if peer_tx.try_send(bytes.to_vec()).is_err() {
-                                close = Some((CLOSE_TRY_AGAIN, "peer queue full"));
-                                break;
+                        match mode {
+                            EndpointMode::V1 => {
+                                if let Some(peer_tx) = peer_sender(&state, &auth.room_id, conn_id) {
+                                    if peer_tx.try_send(bytes.to_vec()).is_err() {
+                                        close = Some((CLOSE_TRY_AGAIN, "peer queue full"));
+                                        break;
+                                    }
+                                }
                             }
+                            EndpointMode::V2 => match route_v2_frame(&state, &auth, conn_id, &bytes) {
+                                Ok(()) => {}
+                                Err(V2RouteError::Invalid) => {
+                                    close = Some((CLOSE_POLICY, "invalid v2 frame"));
+                                    break;
+                                }
+                                Err(V2RouteError::QueueFull) => {
+                                    close = Some((CLOSE_TRY_AGAIN, "peer queue full"));
+                                    break;
+                                }
+                            },
                         }
                     }
                     Message::Text(_) => {
@@ -303,46 +357,102 @@ fn register_connection(
     conn_id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     kill: Arc<Notify>,
+    mode: EndpointMode,
 ) -> Result<(), (u16, &'static str)> {
     let configured = state
         .config
         .read()
         .map(|cfg| {
             cfg.find_room(&auth.room_id).is_some_and(|room| {
-                room.devices.get(auth.device_idx).is_some_and(|device| {
-                    constant_time_eq(device.token_sha256.as_bytes(), auth.token_digest.as_bytes())
-                })
+                let device_ok = room.devices.get(auth.device_idx).is_some_and(|device| {
+                    device.name == auth.device_name
+                        && constant_time_eq(
+                            device.token_sha256.as_bytes(),
+                            auth.token_digest.as_bytes(),
+                        )
+                });
+                let mode_ok = match mode {
+                    EndpointMode::V1 => room.devices.len() == 2,
+                    EndpointMode::V2 => room.devices.len() >= 2,
+                };
+                device_ok && mode_ok
             })
         })
         .unwrap_or(false);
     if !configured {
-        return Err((CLOSE_POLICY, "device credential not configured"));
+        return Err((
+            CLOSE_POLICY,
+            "device credential or endpoint mode not configured",
+        ));
     }
     let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
     let room = rooms.entry(auth.room_id.clone()).or_default();
+    if room.active.iter().any(|c| c.mode != mode) {
+        return Err((CLOSE_POLICY, "room is already using another endpoint mode"));
+    }
     if room.active.iter().any(|c| c.device_idx == auth.device_idx) {
         return Err((CLOSE_DUPLICATE_DEVICE, "device already connected"));
     }
-    if room.active.len() >= 2 {
+    if room.active.len() >= crate::config::MAX_DEVICES_PER_ROOM {
         return Err((CLOSE_ROOM_FULL, "room full"));
     }
+    let new_tx = tx.clone();
     room.active.push(ActiveConnection {
         conn_id,
         device_idx: auth.device_idx,
+        device_name: auth.device_name.clone(),
         token_digest: auth.token_digest.clone(),
+        mode,
         tx,
         kill,
     });
+    if mode == EndpointMode::V2 {
+        for other in room.active.iter().filter(|c| c.conn_id != conn_id) {
+            if other.mode != EndpointMode::V2 {
+                continue;
+            }
+            let _ = other.tx.try_send(build_presence(
+                &other.device_name,
+                PRESENCE_ONLINE,
+                &auth.device_name,
+            ));
+            let _ = new_tx.try_send(build_presence(
+                &auth.device_name,
+                PRESENCE_ONLINE,
+                &other.device_name,
+            ));
+        }
+    }
     Ok(())
 }
 
 fn unregister_connection(state: &AppState, room_id: &str, conn_id: u64) {
     let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
+    let mut remove_room = false;
     if let Some(room) = rooms.get_mut(room_id) {
+        let removed = room
+            .active
+            .iter()
+            .find(|c| c.conn_id == conn_id)
+            .map(|c| (c.device_name.clone(), c.mode));
         room.active.retain(|c| c.conn_id != conn_id);
-        if room.active.is_empty() {
-            rooms.remove(room_id);
+        if let Some((name, EndpointMode::V2)) = removed {
+            for other in &room.active {
+                if other.mode == EndpointMode::V2 {
+                    let _ = other.tx.try_send(build_presence(
+                        &other.device_name,
+                        PRESENCE_OFFLINE,
+                        &name,
+                    ));
+                }
+            }
         }
+        if room.active.is_empty() {
+            remove_room = true;
+        }
+    }
+    if remove_room {
+        rooms.remove(room_id);
     }
 }
 
@@ -353,6 +463,126 @@ fn peer_sender(state: &AppState, room_id: &str, conn_id: u64) -> Option<mpsc::Se
         .iter()
         .find(|c| c.conn_id != conn_id)
         .map(|c| c.tx.clone())
+}
+
+struct V2Frame<'a> {
+    kind: u8,
+    sender: &'a str,
+    target: &'a str,
+    payload: &'a [u8],
+}
+
+fn parse_v2_frame(frame: &[u8]) -> Result<V2Frame<'_>, &'static str> {
+    if frame.len() < 13 || &frame[0..4] != V2_MAGIC {
+        return Err("bad v2 magic");
+    }
+    if frame[4] != V2_VERSION {
+        return Err("bad v2 version");
+    }
+    let kind = frame[5];
+    if !(V2_KIND_HANDSHAKE..=V2_KIND_PRESENCE).contains(&kind) {
+        return Err("bad v2 frame kind");
+    }
+    let mut off = 6;
+    let sender_len = u16::from_be_bytes([frame[off], frame[off + 1]]) as usize;
+    off += 2;
+    if sender_len == 0 || sender_len > V2_MAX_DEVICE_NAME_BYTES || off + sender_len > frame.len() {
+        return Err("bad v2 sender length");
+    }
+    let sender =
+        std::str::from_utf8(&frame[off..off + sender_len]).map_err(|_| "bad sender utf8")?;
+    off += sender_len;
+    if off + 2 > frame.len() {
+        return Err("truncated v2 target length");
+    }
+    let target_len = u16::from_be_bytes([frame[off], frame[off + 1]]) as usize;
+    off += 2;
+    if target_len == 0 || target_len > V2_MAX_DEVICE_NAME_BYTES || off + target_len > frame.len() {
+        return Err("bad v2 target length");
+    }
+    let target =
+        std::str::from_utf8(&frame[off..off + target_len]).map_err(|_| "bad target utf8")?;
+    off += target_len;
+    let payload = &frame[off..];
+    if payload.is_empty() {
+        return Err("empty v2 payload");
+    }
+    Ok(V2Frame {
+        kind,
+        sender,
+        target,
+        payload,
+    })
+}
+
+fn encode_v2_frame(kind: u8, sender: &str, target: &str, payload: &[u8]) -> Vec<u8> {
+    let s = sender.as_bytes();
+    let t = target.as_bytes();
+    let mut out = Vec::with_capacity(10 + s.len() + t.len() + payload.len());
+    out.extend_from_slice(V2_MAGIC);
+    out.push(V2_VERSION);
+    out.push(kind);
+    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s);
+    out.extend_from_slice(&(t.len() as u16).to_be_bytes());
+    out.extend_from_slice(t);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_presence(target: &str, event: u8, device: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(1 + device.len());
+    payload.push(event);
+    payload.extend_from_slice(device.as_bytes());
+    encode_v2_frame(V2_KIND_PRESENCE, "relay", target, &payload)
+}
+
+enum V2RouteError {
+    Invalid,
+    QueueFull,
+}
+
+fn route_v2_frame(
+    state: &AppState,
+    auth: &Auth,
+    conn_id: u64,
+    bytes: &[u8],
+) -> Result<(), V2RouteError> {
+    let frame = parse_v2_frame(bytes).map_err(|_| V2RouteError::Invalid)?;
+    if frame.payload.is_empty() {
+        return Err(V2RouteError::Invalid);
+    }
+    if frame.kind != V2_KIND_HANDSHAKE && frame.kind != V2_KIND_TRANSPORT {
+        return Err(V2RouteError::Invalid);
+    }
+    if frame.sender != auth.device_name || frame.target == auth.device_name {
+        return Err(V2RouteError::Invalid);
+    }
+    let target_exists = state
+        .config
+        .read()
+        .ok()
+        .and_then(|cfg| {
+            cfg.find_room(&auth.room_id)
+                .map(|room| room.devices.iter().any(|d| d.name == frame.target))
+        })
+        .unwrap_or(false);
+    if !target_exists {
+        return Err(V2RouteError::Invalid);
+    }
+    let rooms = state.rooms.lock().map_err(|_| V2RouteError::Invalid)?;
+    let Some(room) = rooms.get(&auth.room_id) else {
+        return Ok(());
+    };
+    let Some(target) = room.active.iter().find(|c| {
+        c.conn_id != conn_id && c.mode == EndpointMode::V2 && c.device_name == frame.target
+    }) else {
+        return Ok(());
+    };
+    target
+        .tx
+        .try_send(bytes.to_vec())
+        .map_err(|_| V2RouteError::QueueFull)
 }
 
 async fn send_close(
@@ -426,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn registration_enforces_two_devices_and_unique_device_slots() {
+    fn registration_enforces_unique_slots_and_supports_v2_rooms() {
         let config = Config {
             rooms: vec![crate::config::RoomConfig {
                 id: "r".repeat(43),
@@ -443,72 +673,146 @@ mod tests {
             }],
             ..Config::default()
         };
-        let state = AppState::new(config.clone());
+        let state = AppState::new(config);
         let room_id = "r".repeat(43);
-        let (tx1, _rx1) = mpsc::channel(2);
-        let (tx2, _rx2) = mpsc::channel(2);
-        let (tx3, _rx3) = mpsc::channel(2);
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (tx2, _rx2) = mpsc::channel(4);
+        let (tx3, _rx3) = mpsc::channel(4);
         let auth0 = Auth {
             room_id: room_id.clone(),
             device_idx: 0,
+            device_name: "a".into(),
             token_digest: "0".repeat(64),
         };
         let auth1 = Auth {
             room_id: room_id.clone(),
             device_idx: 1,
+            device_name: "b".into(),
             token_digest: "1".repeat(64),
         };
         let bad = Auth {
             room_id: "x".repeat(43),
             device_idx: 0,
+            device_name: "a".into(),
             token_digest: "0".repeat(64),
         };
-        register_connection(&state, &auth0, 1, tx1, Arc::new(Notify::new())).unwrap();
-        assert!(
-            register_connection(&state, &auth0, 2, tx2.clone(), Arc::new(Notify::new())).is_err()
-        );
-        register_connection(&state, &auth1, 3, tx2, Arc::new(Notify::new())).unwrap();
-        assert!(register_connection(&state, &bad, 4, tx3, Arc::new(Notify::new())).is_err());
+        register_connection(
+            &state,
+            &auth0,
+            1,
+            tx1,
+            Arc::new(Notify::new()),
+            EndpointMode::V1,
+        )
+        .unwrap();
+        assert!(register_connection(
+            &state,
+            &auth0,
+            2,
+            tx2.clone(),
+            Arc::new(Notify::new()),
+            EndpointMode::V1
+        )
+        .is_err());
+        register_connection(
+            &state,
+            &auth1,
+            3,
+            tx2,
+            Arc::new(Notify::new()),
+            EndpointMode::V1,
+        )
+        .unwrap();
+        assert!(register_connection(
+            &state,
+            &bad,
+            4,
+            tx3.clone(),
+            Arc::new(Notify::new()),
+            EndpointMode::V1
+        )
+        .is_err());
+        // Mixing v1 and v2 connections in one room is rejected.
+        assert!(register_connection(
+            &state,
+            &auth0,
+            5,
+            tx3,
+            Arc::new(Notify::new()),
+            EndpointMode::V2
+        )
+        .is_err());
         unregister_connection(&state, &room_id, 1);
         assert_eq!(state.room_count(), 1);
         unregister_connection(&state, &room_id, 3);
         assert_eq!(state.room_count(), 0);
 
-        // Directly test the room-capacity guard (production config validation limits rooms to 2
-        // devices, so this guard is defense-in-depth against future config changes).
-        let mut expanded = config;
-        expanded.rooms[0].devices.push(crate::config::DeviceConfig {
-            name: "c".into(),
-            token_sha256: "2".repeat(64),
-        });
+        // Three v2 devices can register simultaneously in the same room.
+        let expanded = Config {
+            rooms: vec![crate::config::RoomConfig {
+                id: room_id.clone(),
+                devices: vec![
+                    crate::config::DeviceConfig {
+                        name: "a".into(),
+                        token_sha256: "0".repeat(64),
+                    },
+                    crate::config::DeviceConfig {
+                        name: "b".into(),
+                        token_sha256: "1".repeat(64),
+                    },
+                    crate::config::DeviceConfig {
+                        name: "c".into(),
+                        token_sha256: "2".repeat(64),
+                    },
+                ],
+            }],
+            ..Config::default()
+        };
+        expanded.validate().unwrap();
         let state3 = AppState::new(expanded);
-        let (ta, _ra) = mpsc::channel(2);
-        let (tb, _rb) = mpsc::channel(2);
-        let (tc, _rc) = mpsc::channel(2);
-        let a0 = Auth {
-            room_id: room_id.clone(),
-            device_idx: 0,
-            token_digest: "0".repeat(64),
-        };
-        let a1 = Auth {
-            room_id: room_id.clone(),
-            device_idx: 1,
-            token_digest: "1".repeat(64),
-        };
-        let a2 = Auth {
-            room_id: room_id.clone(),
-            device_idx: 2,
-            token_digest: "2".repeat(64),
-        };
-        register_connection(&state3, &a0, 10, ta, Arc::new(Notify::new())).unwrap();
-        register_connection(&state3, &a1, 11, tb, Arc::new(Notify::new())).unwrap();
-        assert_eq!(
-            register_connection(&state3, &a2, 12, tc, Arc::new(Notify::new()))
-                .err()
-                .unwrap()
-                .0,
-            CLOSE_ROOM_FULL
-        );
+        let (ta, _ra) = mpsc::channel(8);
+        let (tb, _rb) = mpsc::channel(8);
+        let (tc, _rc) = mpsc::channel(8);
+        for (idx, (name, tx)) in [("a", ta), ("b", tb), ("c", tc)].into_iter().enumerate() {
+            let auth = Auth {
+                room_id: room_id.clone(),
+                device_idx: idx,
+                device_name: name.into(),
+                token_digest: format!("{idx}").repeat(64),
+            };
+            register_connection(
+                &state3,
+                &auth,
+                10 + idx as u64,
+                tx,
+                Arc::new(Notify::new()),
+                EndpointMode::V2,
+            )
+            .unwrap();
+        }
         let _ = thread::yield_now();
+    }
+
+    #[test]
+    fn v2_frame_codec_roundtrip_and_rejects_malformed() {
+        let frame = encode_v2_frame(1, "a", "b", b"payload");
+        let parsed = parse_v2_frame(&frame).unwrap();
+        assert_eq!(parsed.kind, 1);
+        assert_eq!(parsed.sender, "a");
+        assert_eq!(parsed.target, "b");
+        assert_eq!(parsed.payload, b"payload");
+        assert!(parse_v2_frame(b"bad").is_err());
+        let mut bad_version = frame.clone();
+        bad_version[4] = 3;
+        assert!(parse_v2_frame(&bad_version).is_err());
+        let mut bad_kind = frame.clone();
+        bad_kind[5] = 9;
+        assert!(parse_v2_frame(&bad_kind).is_err());
+        let presence = build_presence("a", PRESENCE_ONLINE, "b");
+        let parsed = parse_v2_frame(&presence).unwrap();
+        assert_eq!(parsed.kind, V2_KIND_PRESENCE);
+        assert_eq!(parsed.sender, "relay");
+        assert_eq!(parsed.target, "a");
+        assert_eq!(parsed.payload, &[PRESENCE_ONLINE, b'b']);
     }
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clipx_relay::config::Config;
-use clipx_relay::pair::generate_pair_with_listen;
+use clipx_relay::pair::{generate_mesh, generate_pair_with_listen};
 use clipx_relay::server::AppState;
 
 #[derive(Parser)]
@@ -36,6 +36,10 @@ enum Command {
         /// Bind/listen address written to relay.toml (e.g. 127.0.0.1:18080 for local tests).
         #[arg(long)]
         listen: Option<std::net::SocketAddr>,
+        /// v2 routed room: comma-separated device names (2..=32), e.g. mac,windows,android.
+        /// Requires --ws-url ending in /v2/ws; writes one pairing file per device.
+        #[arg(long)]
+        devices: Option<String>,
     },
 }
 
@@ -73,16 +77,35 @@ async fn run() -> Result<(), String> {
             out_dir,
             force,
             listen,
+            devices,
         } => {
-            let generated = generate_pair_with_listen(&ws_url, &out_dir, force, listen)?;
-            println!(
-                "generated relay config: {}",
-                generated.relay_config_path.display()
-            );
-            println!("generated pairing A: {}", generated.device_a_path.display());
-            println!("generated pairing B: {}", generated.device_b_path.display());
-            println!("room id (also in pairing files): {}", generated.room_id);
-            println!("Keep both pairing files private; relay.toml contains only token hashes.");
+            if let Some(device_list) = devices {
+                let names: Vec<String> = device_list
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let generated = generate_mesh(&ws_url, &out_dir, force, listen, &names)?;
+                println!(
+                    "generated v2 relay config: {}",
+                    generated.relay_config_path.display()
+                );
+                for (name, path) in &generated.pairing_paths {
+                    println!("generated pairing {name}: {}", path.display());
+                }
+                println!("room id (also in pairing files): {}", generated.room_id);
+                println!("Keep all pairing files private; relay.toml contains only token hashes.");
+            } else {
+                let generated = generate_pair_with_listen(&ws_url, &out_dir, force, listen)?;
+                println!(
+                    "generated relay config: {}",
+                    generated.relay_config_path.display()
+                );
+                println!("generated pairing A: {}", generated.device_a_path.display());
+                println!("generated pairing B: {}", generated.device_b_path.display());
+                println!("room id (also in pairing files): {}", generated.room_id);
+                println!("Keep both pairing files private; relay.toml contains only token hashes.");
+            }
             Ok(())
         }
         Command::Serve { config } => {

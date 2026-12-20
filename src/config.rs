@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 
+pub const MAX_DEVICES_PER_ROOM: usize = 32;
+
 fn default_listen() -> SocketAddr {
     "0.0.0.0:8080"
         .parse()
@@ -135,9 +137,9 @@ impl Config {
             if !room_ids.insert(room.id.as_str()) {
                 return Err(ConfigError::Invalid("duplicate room id".into()));
             }
-            if room.devices.len() != 2 {
+            if room.devices.len() < 2 || room.devices.len() > MAX_DEVICES_PER_ROOM {
                 return Err(ConfigError::Invalid(format!(
-                    "room {} must contain exactly two devices",
+                    "room {} must contain 2..={MAX_DEVICES_PER_ROOM} devices",
                     room.id
                 )));
             }
@@ -146,6 +148,11 @@ impl Config {
                 if device.name.is_empty() || device.name.len() > 64 {
                     return Err(ConfigError::Invalid(
                         "device name must be 1..=64 characters".into(),
+                    ));
+                }
+                if device.name == "relay" {
+                    return Err(ConfigError::Invalid(
+                        "device name 'relay' is reserved for relay control frames".into(),
                     ));
                 }
                 if !names.insert(device.name.as_str()) {
@@ -261,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn requires_exactly_two_devices_and_unique_hashes() {
+    fn validates_device_count_names_and_unique_hashes() {
         let mut c = valid_config();
         c.rooms[0].devices.pop();
         assert!(c.validate().is_err());
@@ -270,6 +277,27 @@ mod tests {
         assert!(c.validate().is_err());
         let mut c = valid_config();
         c.rooms[0].devices[1].token_sha256 = "A".repeat(64);
+        assert!(c.validate().is_err());
+
+        // Three devices are valid now (v2 routed rooms).
+        let mut c = valid_config();
+        c.rooms[0].devices.push(DeviceConfig {
+            name: "device-c".into(),
+            token_sha256: "2".repeat(64),
+        });
+        c.validate().unwrap();
+
+        // Too many devices and reserved relay name are rejected.
+        let mut c = valid_config();
+        for i in 2..=MAX_DEVICES_PER_ROOM {
+            c.rooms[0].devices.push(DeviceConfig {
+                name: format!("device-{i}"),
+                token_sha256: format!("{:064x}", i),
+            });
+        }
+        assert!(c.validate().is_err());
+        let mut c = valid_config();
+        c.rooms[0].devices[1].name = "relay".into();
         assert!(c.validate().is_err());
     }
 
