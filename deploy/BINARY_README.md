@@ -48,6 +48,8 @@ PASTESPAN_ADMIN_TOKEN="$(openssl rand -hex 32)" \
 ./pastespan-relay --version
 ```
 
+三步配对流程和更新不影响配对的说明见 `docs/PAIRING.md`。
+
 ## 目录说明
 
 - `pastespan-relay`：当前平台 release 二进制；

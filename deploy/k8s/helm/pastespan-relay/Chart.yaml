@@ -1,0 +1,6 @@
+apiVersion: v2
+name: pastespan-relay
+description: PasteSpan Relay self-hosted beta (zero-storage end-to-end encrypted clipboard relay)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

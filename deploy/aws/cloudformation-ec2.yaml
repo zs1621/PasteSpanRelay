@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  PasteSpan Relay 0.2.0 self-hosted beta on a single Amazon EC2 instance
+  (Docker image + Caddy automatic HTTPS + web admin console).
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: Public hostname that resolves to the instance public IP (for example relay.example.com)
+    AllowedPattern: '^[A-Za-z0-9.-]+$'
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Admin token for https://<DomainName>/admin (at least 16 characters)
+  RelayVersion:
+    Type: String
+    Default: '0.2.0'
+    Description: PasteSpan Relay release version (without the relay-v prefix)
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+    Description: x86_64 EC2 instance type with enough memory for the relay and Caddy
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 x86_64 AMI from SSM public parameters
+
+Resources:
+  RelaySecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PasteSpan Relay HTTPS ingress (HTTP redirect, HTTPS, HTTP/3 UDP)
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Caddy HTTP redirect and ACME HTTP challenge
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: PasteSpan Relay HTTPS and WSS
+        - IpProtocol: udp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Caddy HTTP/3 QUIC
+
+  RelayRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  RelayInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref RelayRole
+
+  RelayInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref RelayInstanceProfile
+      SecurityGroupIds:
+        - !Ref RelaySecurityGroup
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #!/bin/bash
+              set -euo pipefail
+              export PASTESPAN_DOMAIN="${DomainName}"
+              export PASTESPAN_ADMIN_TOKEN="${AdminToken}"
+              export PASTESPAN_RELAY_VERSION="${RelayVersion}"
+              mkdir -p /opt/pastespan-relay
+              curl -fsSL https://raw.githubusercontent.com/zs1621/PasteSpanRelay/main/deploy/cloud-bootstrap.sh \
+                -o /root/cloud-bootstrap.sh
+              bash /root/cloud-bootstrap.sh > /var/log/pastespan-bootstrap.log 2>&1
+            - DomainName: !Ref DomainName
+              AdminToken: !Ref AdminToken
+              RelayVersion: !Ref RelayVersion
+      Tags:
+        - Key: Name
+          Value: pastespan-relay
+
+Outputs:
+  InstanceId:
+    Description: EC2 instance ID
+    Value: !Ref RelayInstance
+  PublicIp:
+    Description: Point the DomainName DNS record to this public IP
+    Value: !GetAtt RelayInstance.PublicIp
+  AdminUrl:
+    Description: Admin console URL (after DNS points to PublicIp and Caddy obtains TLS)
+    Value: !Sub https://${DomainName}/admin
+  BootstrapLog:
+    Description: Connect with SSM Session Manager and inspect /var/log/pastespan-bootstrap.log if needed
+    Value: /var/log/pastespan-bootstrap.log

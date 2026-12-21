@@ -58,6 +58,11 @@ Windows/macOS 将对应 TOML 放入各客户端的数据目录后重启。首次
 
 镜像特点：基于 `scratch` 的单层镜像，内含静态 musl 二进制，以非 root UID `10001` 运行，暴露
 `8080`，健康检查使用内置 `pastespan-relay health --addr 127.0.0.1:8080`，无需容器内 shell/curl。
+镜像也会发布到 `ghcr.io/zs1621/pastespan-relay:@VERSION@`，Kubernetes Helm Chart 可直接引用。
+
+云平台模板位于源码仓库 `deploy/`：`deploy/aws`（AWS EC2 CloudFormation）、`deploy/aliyun`
+（阿里云 ECS ROS / SSH 一键脚本）、`deploy/k8s`（Kubernetes Helm + 一键安装脚本）；
+`deploy/cloud-bootstrap.sh` 适用于任意 Ubuntu/Debian/Amazon Linux/Alibaba Cloud Linux 云主机。
 
 ## 方式二：Linux 二进制 + systemd
 

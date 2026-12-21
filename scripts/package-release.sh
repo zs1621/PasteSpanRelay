@@ -86,7 +86,7 @@ pack_binary() {
   install -m 644 config/selfhost.toml config/relay.example.toml "$dir/config/"
   install -m 644 deploy/pastespan-relay.service deploy/Caddyfile "$dir/deploy/"
   install -m 755 deploy/install-binary.sh "$dir/deploy/install-binary.sh"
-  install -m 644 docs/SELFHOST.md docs/PROTOCOL.md "$dir/docs/"
+  install -m 644 docs/SELFHOST.md docs/PAIRING.md docs/PROTOCOL.md "$dir/docs/"
   if [[ "$platform" == linux-* ]]; then
     install -m 755 deploy/install-binary.sh "$dir/install.sh"
   fi
@@ -106,7 +106,7 @@ install -m 644 Caddyfile "$docker_dir/Caddyfile"
 install -m 644 .env.example "$docker_dir/.env.example"
 install -m 644 config/selfhost.toml "$docker_dir/config/selfhost.toml"
 install -m 755 scripts/selfhost-up.sh "$docker_dir/scripts/selfhost-up.sh"
-install -m 644 docs/SELFHOST.md docs/PROTOCOL.md "$docker_dir/docs/"
+install -m 644 docs/SELFHOST.md docs/PAIRING.md docs/PROTOCOL.md "$docker_dir/docs/"
 render deploy/DOCKER_README.md > "$docker_dir/README.md"
 install -m 644 LICENSE "$docker_dir/LICENSE"
 tar -czf "$DIST/bundles/pastespan-relay-$VERSION-docker-deploy.tar.gz" -C "$stage" "pastespan-relay-$VERSION-docker-deploy"

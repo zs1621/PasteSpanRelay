@@ -1,0 +1,83 @@
+ROSTemplateFormatVersion: '2015-09-01'
+Description: >-
+  PasteSpan Relay 0.2.0 self-hosted beta on a single Aliyun ECS instance
+  (Docker image + Caddy automatic HTTPS + web admin console).
+Parameters:
+  DomainName:
+    Type: String
+    Description: Public hostname that resolves to the ECS public IP (for example relay.example.com)
+    AllowedPattern: '^[A-Za-z0-9.-]+$'
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Admin token for https://<DomainName>/admin (at least 16 characters)
+  RelayVersion:
+    Type: String
+    Default: '0.2.0'
+    Description: PasteSpan Relay release version (without the relay-v prefix)
+  InstanceType:
+    Type: String
+    Default: ecs.e-c1m1.large
+    AssociationProperty: ALIYUN::ECS::Instance::InstanceType
+  ImageId:
+    Type: String
+    AssociationProperty: ALIYUN::ECS::Instance::ImageId
+    Description: Select an Ubuntu/Debian/Alibaba Cloud Linux image in the ROS console
+  VpcId:
+    Type: String
+    AssociationProperty: ALIYUN::ECS::VPC::VPCId
+  VSwitchId:
+    Type: String
+    AssociationProperty: ALIYUN::ECS::VSwitch::VSwitchId
+Resources:
+  RelaySecurityGroup:
+    Type: ALIYUN::ECS::SecurityGroup
+    Properties:
+      SecurityGroupName: pastespan-relay
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          PortRange: 80/80
+          SourceCidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          PortRange: 443/443
+          SourceCidrIp: 0.0.0.0/0
+        - IpProtocol: udp
+          PortRange: 443/443
+          SourceCidrIp: 0.0.0.0/0
+  RelayInstance:
+    Type: ALIYUN::ECS::Instance
+    Properties:
+      InstanceName: pastespan-relay
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref ImageId
+      VSwitchId: !Ref VSwitchId
+      SecurityGroupId: !Ref RelaySecurityGroup
+      AllocatePublicIP: true
+      InternetMaxBandwidthOut: 5
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -euo pipefail
+            export PASTESPAN_DOMAIN="${DomainName}"
+            export PASTESPAN_ADMIN_TOKEN="${AdminToken}"
+            export PASTESPAN_RELAY_VERSION="${RelayVersion}"
+            mkdir -p /opt/pastespan-relay
+            curl -fsSL https://raw.githubusercontent.com/zs1621/PasteSpanRelay/main/deploy/cloud-bootstrap.sh \
+              -o /root/cloud-bootstrap.sh
+            bash /root/cloud-bootstrap.sh > /var/log/pastespan-bootstrap.log 2>&1
+          - DomainName: !Ref DomainName
+            AdminToken: !Ref AdminToken
+            RelayVersion: !Ref RelayVersion
+Outputs:
+  InstanceId:
+    Description: ECS instance ID
+    Value: !Ref RelayInstance
+  PublicIp:
+    Description: Point the DomainName DNS record to this public IP
+    Value: !GetAtt RelayInstance.PublicIpAddress
+  AdminUrl:
+    Description: Admin console URL (after DNS points to PublicIp and Caddy obtains TLS)
+    Value: !Sub https://${DomainName}/admin

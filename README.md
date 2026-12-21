@@ -101,6 +101,21 @@ pairing rotate the room's tokens and immediately invalidate old pairing files. A
 QR link directly; Windows/macOS download the TOML into their data directory.
 
 Step-by-step guide, backup/troubleshooting, and limitations: [`docs/SELFHOST.md`](docs/SELFHOST.md).
+Three-step client pairing guide and update-compatibility guarantees: [`docs/PAIRING.md`](docs/PAIRING.md).
+
+### Cloud and Kubernetes one-command deployment
+
+- **AWS EC2 (CloudFormation)**: [`deploy/aws/README.md`](deploy/aws/README.md) and
+  `deploy/aws/cloudformation-ec2.yaml` create an EC2 instance, security group, SSM role and run
+  `deploy/cloud-bootstrap.sh` from User Data.
+- **Aliyun ECS (ROS / SSH)**: [`deploy/aliyun/README.md`](deploy/aliyun/README.md) and
+  `deploy/aliyun/ros-ecs.yaml` create an ECS instance with the same bootstrap flow; existing ECS
+  hosts can run `deploy/cloud-bootstrap.sh` over SSH.
+- **Kubernetes (Helm)**: [`deploy/k8s/README.md`](deploy/k8s/README.md) and
+  `deploy/k8s/install.sh` deploy the single-replica relay from
+  `ghcr.io/zs1621/pastespan-relay` with PVC persistence, Secret admin token and Ingress/TLS.
+- **Any Linux VM**: `deploy/cloud-bootstrap.sh` supports Ubuntu/Debian/Amazon Linux/Alibaba Cloud
+  Linux and downloads the checksum-verified release image and Compose bundle.
 
 ### CLI alternative and manual revocation
 
@@ -145,7 +160,7 @@ gitignored `CICD.md`; no secrets or pairing files are committed.
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (v1 legacy and v2 routed multi-device framing, pairing files, presence and close codes).
 
-- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.1.0"}`.
+- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.2.0"}`.
 - The Docker image and Compose service include a `curl` health check.
 
 ## Tests

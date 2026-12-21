@@ -1,0 +1,57 @@
+# Single replica only: rooms and active WebSocket connections live in memory.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/zs1621/pastespan-relay
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# Admin token for /admin and /api/admin. Either set adminToken or existingSecret.
+adminToken: ""
+existingSecret: ""
+
+domain: relay.example.com
+
+service:
+  type: ClusterIP
+  port: 8080
+
+persistence:
+  enabled: true
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 1Gi
+
+ingress:
+  enabled: true
+  className: ""
+  annotations: {}
+  tls:
+    enabled: true
+    secretName: ""
+  certManager:
+    enabled: false
+    issuerKind: ClusterIssuer
+    issuerName: letsencrypt-prod
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

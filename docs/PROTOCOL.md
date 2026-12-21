@@ -150,7 +150,7 @@ other peers' sessions. The relay cannot read clipboard content, message IDs, or 
 `GET /healthz` returns `200 OK` with JSON:
 
 ```json
-{"status":"ok","service":"pastespan-relay","version":"0.1.0"}
+{"status":"ok","service":"pastespan-relay","version":"0.2.0"}
 ```
 
 It exposes no room, token, connection, or payload information.

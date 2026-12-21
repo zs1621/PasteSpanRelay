@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "pastespan-relay.fullname" . }}
+  labels:
+    {{- include "pastespan-relay.labels" . | nindent 4 }}
+spec:
+  # Do not scale horizontally: rooms and WebSocket connections are in-memory.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "pastespan-relay.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "pastespan-relay.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/admin-secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --config
+            - /etc/pastespan/relay.toml
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: PASTESPAN_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "pastespan-relay.adminSecretName" . }}
+                  key: PASTESPAN_ADMIN_TOKEN
+          livenessProbe:
+            exec:
+              command:
+                - /usr/local/bin/pastespan-relay
+                - health
+                - --addr
+                - 127.0.0.1:8080
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 5
+          readinessProbe:
+            exec:
+              command:
+                - /usr/local/bin/pastespan-relay
+                - health
+                - --addr
+                - 127.0.0.1:8080
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /etc/pastespan
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "pastespan-relay.fullname" . }}-data
+          {{- else }}
+          emptyDir:
+            sizeLimit: 64Mi
+          {{- end }}

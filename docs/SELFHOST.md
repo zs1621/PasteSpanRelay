@@ -66,6 +66,9 @@ curl -fsS https://relay.example.com/healthz
 
 二维码/链接包含敏感配对令牌：不要发到群聊、Issue 或截图中。配对成功后设备会固定对端公钥；重连时若公钥变化会显示 `KeyMismatch` 并阻止同步。
 
+
+详细的三步配对流程（含 Android 扫码、Windows/macOS TOML 导入、核对码确认和更新不影响配对的保证）见 [PAIRING.md](PAIRING.md)。
+
 ## 管理房间和设备
 
 管理台显示每个房间的设备及在线状态，并提供以下操作：

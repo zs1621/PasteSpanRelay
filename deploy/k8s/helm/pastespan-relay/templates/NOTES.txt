@@ -1,0 +1,15 @@
+PasteSpan Relay is being deployed.
+
+Admin URL (after DNS and TLS are ready):
+  https://{{ .Values.domain }}/admin
+
+{{- if not .Values.existingSecret }}
+Use the adminToken value passed to Helm to sign in. It is stored in the
+{{ include "pastespan-relay.adminSecretName" . }} Secret (do not commit values.yaml with a real token).
+{{- end }}
+
+Check status:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "pastespan-relay.fullname" . }}
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "pastespan-relay.fullname" . }}
+
+Next: follow docs/PAIRING.md to create a room and pair clients in three steps.

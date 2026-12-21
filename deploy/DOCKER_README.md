@@ -17,6 +17,13 @@ docker load -i pastespan-relay-@VERSION@-docker-linux-arm64.tar.gz
 docker image inspect pastespan-relay:@VERSION@ --format '{{.Architecture}} {{.Os}}'
 ```
 
+也可以直接从 GHCR 拉取多架构镜像（Linux amd64/arm64）：
+
+```sh
+docker pull ghcr.io/zs1621/pastespan-relay:@VERSION@
+docker tag ghcr.io/zs1621/pastespan-relay:@VERSION@ pastespan-relay:@VERSION@
+```
+
 ## 启动
 
 解压本部署包并进入目录，执行（域名需已解析到本机并放行 TCP 80/443、UDP 443）：
@@ -37,6 +44,8 @@ docker image inspect pastespan-relay:@VERSION@ --format '{{.Architecture}} {{.Os
 2. 创建 v2 房间（例如 `mac,windows,android`）；
 3. 下载 `device-<name>.toml` 或让 Android 扫描二维码/打开配对链接；
 4. 在两台设备核对相同核对码后分别点击确认。
+
+三步配对流程和更新不影响配对的说明见 `docs/PAIRING.md`。
 
 ## 说明
 

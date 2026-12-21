@@ -1,6 +1,6 @@
 FROM scratch
 ARG TARGETARCH
-ARG VERSION=0.1.0
+ARG VERSION=0.2.0
 LABEL org.opencontainers.image.title="PasteSpan Relay" \
       org.opencontainers.image.description="Single-instance, zero-storage end-to-end encrypted clipboard relay" \
       org.opencontainers.image.version=$VERSION \
