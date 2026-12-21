@@ -1,4 +1,4 @@
-# ClipX Relay Protocol (v1 and v2)
+# PasteSpan Relay Protocol (v1 and v2)
 
 This document describes the relay-facing transport. It is transport-only: the relay never
 interprets, decrypts, logs, or stores application payloads.
@@ -113,7 +113,20 @@ devices = ["android", "mac", "windows"]   # complete roster, includes this devic
 ```
 
 The relay configuration stores one `token_sha256` per device; each pairing file contains only its
-own plaintext token and the shared device roster. Noise roles are deterministic: for each pair
+own plaintext token and the shared device roster.
+
+The self-hosted admin UI can also present a pairing link/QR payload:
+
+```text
+pastespan://pair?data=<base64url-without-padding of the UTF-8 pairing TOML>
+```
+
+The `data` value is standard base64url (no padding), e.g. 253 bytes of TOML becomes 338 characters.
+Clients that handle the link decode it to the same pairing TOML and validate it identically; the
+link embeds a plaintext device token and must be treated as secret. Android registers a
+`pastespan://pair` VIEW intent and also accepts the link pasted into its import dialog.
+
+Noise roles are deterministic: for each pair
 of devices, the lexicographically smaller ASCII device name is the Noise XX initiator and the
 larger name is the responder. Every device performs a separate Noise XX handshake with every
 other device (pairwise sessions), shows/pins each peer's fingerprint separately, and sends its
@@ -124,7 +137,7 @@ clipboard envelope encrypted separately to every trusted peer. Device names are 
 
 Pairing files carry `protocol_version = 1` (legacy two-device) or `protocol_version = 2`
 (routed multi-device); clients must reject unknown protocol versions. The encrypted envelope
-inside binary frames is defined by the ClipX client, not this open relay.
+inside binary frames is defined by the PasteSpan client, not this open relay.
 Clients establish a Noise XX handshake with `Noise_XX_25519_ChaChaPoly_BLAKE2s` over the relayed
 binary frames, make a human comparison of each peer's handshake digest, pin the peer's static
 public key (DPAPI/Keychain/Android Keystore protected), and thereafter encrypt each clipboard
@@ -137,7 +150,7 @@ other peers' sessions. The relay cannot read clipboard content, message IDs, or 
 `GET /healthz` returns `200 OK` with JSON:
 
 ```json
-{"status":"ok","service":"clipx-relay","version":"0.1.0"}
+{"status":"ok","service":"pastespan-relay","version":"0.1.0"}
 ```
 
 It exposes no room, token, connection, or payload information.

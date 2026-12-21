@@ -1,0 +1,15 @@
+FROM scratch
+ARG TARGETARCH
+ARG VERSION=0.1.0
+LABEL org.opencontainers.image.title="PasteSpan Relay" \
+      org.opencontainers.image.description="Single-instance, zero-storage end-to-end encrypted clipboard relay" \
+      org.opencontainers.image.version=$VERSION \
+      org.opencontainers.image.licenses="MIT"
+COPY --chmod=755 bin/pastespan-relay-${TARGETARCH} /usr/local/bin/pastespan-relay
+COPY --chown=10001:10001 etc/pastespan/ /etc/pastespan/
+USER 10001:10001
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=5 \
+  CMD ["/usr/local/bin/pastespan-relay", "health", "--addr", "127.0.0.1:8080"]
+ENTRYPOINT ["/usr/local/bin/pastespan-relay"]
+CMD ["serve", "--config", "/etc/pastespan/relay.toml"]

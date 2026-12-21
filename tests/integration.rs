@@ -1,6 +1,6 @@
-use clipx_relay::config::{hash_token, Config, DeviceConfig, RoomConfig};
-use clipx_relay::server::AppState;
 use futures_util::{SinkExt, StreamExt};
+use pastespan_relay::config::{hash_token, Config, DeviceConfig, RoomConfig};
+use pastespan_relay::server::AppState;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -50,7 +50,7 @@ fn config_with(
 async fn start(config: Config) -> (SocketAddr, AppState, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (router, state) = clipx_relay::router(config);
+    let (router, state) = pastespan_relay::router(config);
     let handle = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
     });
@@ -517,4 +517,218 @@ async fn v2_offline_target_frames_are_dropped_not_stored() {
     let leaked = tokio::time::timeout(Duration::from_millis(150), b.next()).await;
     assert!(leaked.is_err());
     task.abort();
+}
+
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let status = text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_string())
+        .unwrap_or_default();
+    (status, body)
+}
+
+#[tokio::test]
+async fn selfhost_admin_creates_room_issues_pairings_and_rotates_tokens() {
+    const ADMIN_TOKEN: &str = "admin-test-token-0123456789";
+    let dir = std::env::temp_dir().join(format!(
+        "pastespan-admin-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("relay.toml");
+    std::fs::write(
+        &config_path,
+        toml::to_string_pretty(&Config::default()).unwrap(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (router, _state) = pastespan_relay::router_with_admin(
+        Config::default(),
+        Some(pastespan_relay::AdminState::new(
+            ADMIN_TOKEN,
+            config_path.clone(),
+        )),
+    );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let auth = format!("Bearer {ADMIN_TOKEN}");
+    let auth_headers = [("Authorization", auth.as_str())];
+
+    let (status, body) = http_request(addr, "GET", "/admin", &[], None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("PasteSpan Relay"));
+    let (status, _) = http_request(addr, "GET", "/api/admin/rooms", &[], None).await;
+    assert_eq!(status, 401);
+    let (status, _) = http_request(
+        addr,
+        "GET",
+        "/api/admin/rooms",
+        &[("Authorization", "Bearer wrong-token-0123456789")],
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, body) = http_request(addr, "GET", "/api/admin/rooms", &auth_headers, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "[]");
+
+    let create_body =
+        r#"{"devices":["phone","laptop"],"relay_url":"wss://relay.example.test/v2/ws"}"#;
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/api/admin/rooms",
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(status, 200, "create failed: {body}");
+    let bundle: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let room_id = bundle["room_id"].as_str().unwrap().to_string();
+    assert_eq!(bundle["devices"][0], "laptop");
+    assert_eq!(bundle["pairings"].as_array().unwrap().len(), 2);
+    let saved = std::fs::read_to_string(&config_path).unwrap();
+    let mut first_tokens = Vec::new();
+    for pairing in bundle["pairings"].as_array().unwrap() {
+        let toml = pairing["toml"].as_str().unwrap();
+        let parsed: pastespan_relay::pair::PairingFile = toml::from_str(toml).unwrap();
+        assert_eq!(parsed.protocol_version, 2);
+        assert_eq!(parsed.devices, vec!["laptop", "phone"]);
+        assert!(pairing["link"]
+            .as_str()
+            .unwrap()
+            .starts_with("pastespan://pair?data="));
+        assert!(
+            !saved.contains(&parsed.token),
+            "plaintext token must not be persisted"
+        );
+        assert!(saved.contains(&hash_token(&parsed.token)));
+        first_tokens.push(parsed.token);
+    }
+    Config::load(&config_path).unwrap();
+
+    let (status, body) = http_request(addr, "GET", "/api/admin/rooms", &auth_headers, None).await;
+    assert_eq!(status, 200, "list failed: {body}");
+    let rooms: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rooms[0]["id"], room_id);
+    assert_eq!(rooms[0]["devices"].as_array().unwrap().len(), 2);
+    assert_eq!(rooms[0]["devices"][0]["online"], false);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/admin/rooms/{room_id}/rotate"),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"relay_url":"wss://relay.example.test/v2/ws"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "rotate failed: {body}");
+    let rotated: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let rotated_pair: pastespan_relay::pair::PairingFile =
+        toml::from_str(rotated["pairings"][0]["toml"].as_str().unwrap()).unwrap();
+    assert!(!first_tokens.contains(&rotated_pair.token));
+    let saved = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved.contains(&first_tokens[0]));
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/admin/rooms/{room_id}/devices/add"),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"name":"tablet","relay_url":"wss://relay.example.test/v2/ws"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "add failed: {body}");
+    let added: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(added["devices"].as_array().unwrap().len(), 3);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/admin/rooms/{room_id}/devices/remove"),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"name":"tablet","relay_url":"wss://relay.example.test/v2/ws"}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "remove failed: {body}");
+    let removed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(removed["devices"].as_array().unwrap().len(), 2);
+
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        &format!("/api/admin/rooms/{room_id}/devices/remove"),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"name":"phone","relay_url":"wss://relay.example.test/v2/ws"}"#),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let saved = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved.contains("tablet"));
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/api/admin/rooms/{room_id}/delete"),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(status, 200, "delete failed: {body}");
+    let cfg = Config::load(&config_path).unwrap();
+    assert!(cfg.rooms.is_empty());
+    let (status, body) = http_request(addr, "GET", "/api/admin/rooms", &auth_headers, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(body.trim(), "[]");
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

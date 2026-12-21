@@ -26,6 +26,6 @@ echo "== release build =="
 cargo build --release --locked
 
 echo "== example config =="
-./target/release/clipx-relay check-config --config config/relay.example.toml
+./target/release/pastespan-relay check-config --config config/relay.example.toml
 
 echo "relay validation passed"

@@ -1,18 +1,18 @@
 [package]
-name = "clipx-relay"
+name = "pastespan-relay"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Single-instance, zero-storage WebSocket binary relay for ClipX pairings"
-repository = "https://example.invalid/clipx-relay"
+description = "Single-instance, zero-storage WebSocket binary relay for PasteSpan pairings"
+repository = "https://example.invalid/pastespan-relay"
 publish = false
 
 [lib]
-name = "clipx_relay"
+name = "pastespan_relay"
 path = "src/lib.rs"
 
 [[bin]]
-name = "clipx-relay"
+name = "pastespan-relay"
 path = "src/main.rs"
 
 [dependencies]

@@ -43,10 +43,19 @@ pub struct GeneratedMesh {
     pub room_id: String,
 }
 
-fn random_token(bytes: usize) -> String {
+pub(crate) fn random_token(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     OsRng.fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// Encode a pairing TOML document as a link that can be shown as a QR code or passed to a
+/// client deep link handler. The payload is base64url without padding so it is URL-safe.
+pub fn encode_pairing_link(toml_text: &str) -> String {
+    format!(
+        "pastespan://pair?data={}",
+        URL_SAFE_NO_PAD.encode(toml_text.as_bytes())
+    )
 }
 
 pub fn generate_pair(
@@ -271,7 +280,7 @@ mod tests {
     #[test]
     fn generates_loadable_config_and_two_pairing_files() {
         let dir = std::env::temp_dir().join(format!(
-            "clipx-relay-pair-test-{}-{}",
+            "pastespan-relay-pair-test-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -299,7 +308,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_relay_urls() {
-        let dir = std::env::temp_dir().join("clipx-relay-pair-bad-url");
+        let dir = std::env::temp_dir().join("pastespan-relay-pair-bad-url");
         assert!(generate_pair("http://relay.example.test/v1/ws", &dir, true).is_err());
         assert!(generate_pair("wss://relay.example.test/v1/ws/", &dir, true).is_err());
     }
@@ -307,7 +316,7 @@ mod tests {
     #[test]
     fn generates_v2_mesh_room_for_three_devices() {
         let dir = std::env::temp_dir().join(format!(
-            "clipx-relay-mesh-test-{}-{}",
+            "pastespan-relay-mesh-test-{}-{}",
             std::process::id(),
             rand::random::<u64>()
         ));

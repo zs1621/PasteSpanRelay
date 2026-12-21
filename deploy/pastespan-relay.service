@@ -1,0 +1,25 @@
+[Unit]
+Description=PasteSpan Relay
+Documentation=https://github.com/zs1621/PasteSpanRelay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pastespan
+Group=pastespan
+EnvironmentFile=/etc/pastespan-relay/pastespan-relay.env
+ExecStart=/opt/pastespan-relay/pastespan-relay serve --config /etc/pastespan-relay/relay.toml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/pastespan-relay
+CapabilityBoundingSet=
+RestrictSUIDSGID=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

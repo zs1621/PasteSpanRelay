@@ -1,0 +1,12 @@
+# Initial configuration for the one-command self-hosted deployment.
+# The admin UI writes rooms and token hashes into this file inside the relay_config volume.
+listen = "0.0.0.0:8080"
+
+heartbeat_interval_secs = 15
+heartbeat_timeout_secs = 45
+max_frame_bytes = 65536
+max_messages_per_second = 40
+rate_burst = 80
+max_outbound_queue = 64
+
+rooms = []

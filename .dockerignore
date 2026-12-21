@@ -1,6 +1,8 @@
 target
 .git
-.github
-config/relay.toml
 .env
-*.pem
+CICD.md
+pairing
+config/relay.toml
+*.log
+*.tmp

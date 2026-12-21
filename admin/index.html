@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PasteSpan Relay · 自部署管理台</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <script src="/admin/qrcode.min.js" defer></script>
+  <script src="/admin/app.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">PasteSpan Relay</p>
+        <h1>自部署管理台</h1>
+        <p class="subtitle">创建房间、下发配对配置、撤销设备。令牌仅在生成时显示一次，服务器只保存哈希。</p>
+      </div>
+      <span id="authBadge" class="badge badge-muted">未连接</span>
+    </header>
+
+    <section id="loginPanel" class="panel login-panel">
+      <h2>使用管理令牌进入</h2>
+      <label for="tokenInput">管理令牌</label>
+      <div class="row">
+        <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="输入 PASTESPAN_ADMIN_TOKEN">
+        <button id="connectBtn" class="primary" type="button">验证并进入</button>
+      </div>
+      <p class="hint">令牌来自服务器环境变量 <code>PASTESPAN_ADMIN_TOKEN</code>，只保存在当前标签页的 sessionStorage 中。</p>
+      <p id="loginError" class="error" hidden></p>
+    </section>
+
+    <div id="workspace" hidden>
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>创建房间</h2>
+            <p class="hint">填写设备名后用逗号分隔，例如 <code>mac,windows,android</code>。最多 32 台设备。</p>
+          </div>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label for="devicesInput">设备名</label>
+            <input id="devicesInput" type="text" value="mac,windows,android" spellcheck="false" placeholder="mac,windows,android">
+          </div>
+          <div class="field">
+            <label for="relayUrlInput">Relay URL</label>
+            <input id="relayUrlInput" type="text" spellcheck="false" placeholder="wss://relay.example.com/v2/ws">
+          </div>
+        </div>
+        <div class="actions">
+          <button id="createBtn" class="primary" type="button">创建房间并生成配对</button>
+        </div>
+        <p class="hint">添加/移除设备或重新生成配对会轮换该房间所有设备的令牌，旧配对配置会立即失效，请让每台设备重新导入新的配置。</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>已有房间</h2>
+            <p class="hint">在线状态每 5 秒刷新；服务器不保存消息和离线队列。</p>
+          </div>
+          <button id="refreshBtn" class="secondary" type="button">刷新</button>
+        </div>
+        <div id="rooms" class="rooms"></div>
+      </section>
+
+      <section id="issuedPanel" class="panel issued-panel" hidden>
+        <div class="warning">
+          <strong>仅显示一次：</strong>下面的配对配置包含明文设备令牌。服务器只保存令牌哈希，离开或刷新页面前请完成下载/导入。
+        </div>
+        <div class="panel-head">
+          <div>
+            <h2>配对配置</h2>
+            <p id="issuedMeta" class="hint"></p>
+          </div>
+          <button id="closeIssuedBtn" class="secondary" type="button">收起</button>
+        </div>
+        <p class="hint">Android 可用系统相机/二维码扫描打开链接自动导入；Windows 与 macOS 请下载对应 <code>device-&lt;name&gt;.toml</code> 并放入应用数据目录后重启客户端。</p>
+        <div id="issuedList" class="pairings"></div>
+      </section>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </main>
+</body>
+</html>

@@ -1,0 +1,154 @@
+name: release-artifacts
+
+on:
+  push:
+    tags:
+      - "relay-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Tests
+        run: cargo test --all-targets --locked
+      - name: Native release build
+        run: cargo build --release --locked
+      - name: Validate example and self-host configs
+        run: |
+          ./target/release/pastespan-relay check-config --config config/relay.example.toml
+          ./target/release/pastespan-relay check-config --config config/selfhost.toml
+
+  linux-binaries:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-musl
+      - name: Build static Linux binaries (x86_64 + aarch64)
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          lld="$(rustc --print sysroot)/lib/rustlib/$host/bin/rust-lld"
+          test -x "$lld"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="$lld" \
+            cargo build --release --locked --target x86_64-unknown-linux-musl
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$lld" \
+            cargo build --release --locked --target aarch64-unknown-linux-musl
+          mkdir -p release-bin
+          cp target/x86_64-unknown-linux-musl/release/pastespan-relay \
+            release-bin/pastespan-relay-linux-x86_64-musl
+          cp target/aarch64-unknown-linux-musl/release/pastespan-relay \
+            release-bin/pastespan-relay-linux-aarch64-musl
+          chmod 755 release-bin/*
+          file release-bin/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: release-bin/*
+
+  macos-binaries:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99.1"
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+      - name: Build macOS binaries (arm64 + x86_64)
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          mkdir -p release-bin
+          cp target/aarch64-apple-darwin/release/pastespan-relay \
+            release-bin/pastespan-relay-macos-arm64
+          cp target/x86_64-apple-darwin/release/pastespan-relay \
+            release-bin/pastespan-relay-macos-x86_64
+          chmod 755 release-bin/*
+          file release-bin/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-binaries
+          path: release-bin/*
+
+  package:
+    needs:
+      - linux-binaries
+      - macos-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries
+          path: release-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-binaries
+          path: release-bin
+      - name: Package binaries, bundles, checksums, and Docker images
+        run: |
+          set -euo pipefail
+          chmod 755 release-bin/* scripts/package-release.sh
+          ./scripts/package-release.sh --bin-dir release-bin --with-docker
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pastespan-relay-release-artifacts
+          path: dist
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/relay-v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pastespan-relay-release-artifacts
+          path: dist
+      - name: Create or update GitHub Release in source repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#relay-v}"
+          title="PasteSpan Relay ${version} — 自部署服务端"
+          (cd dist/release && sha256sum -c SHA256SUMS.txt)
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
+              --title "$title" --notes-file dist/README.md
+            gh release upload "$tag" dist/release/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$tag" dist/release/* -R "$GITHUB_REPOSITORY" \
+              --title "$title" --notes-file dist/README.md
+          fi

@@ -1,0 +1,45 @@
+services:
+  relay:
+    image: pastespan-relay:@VERSION@
+    pull_policy: never
+    restart: unless-stopped
+    command: ["serve", "--config", "/etc/pastespan/relay.toml"]
+    environment:
+      PASTESPAN_ADMIN_TOKEN: ${PASTESPAN_ADMIN_TOKEN:?set PASTESPAN_ADMIN_TOKEN in .env}
+    volumes:
+      - relay_config:/etc/pastespan
+    expose:
+      - "8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/pastespan-relay", "health", "--addr", "127.0.0.1:8080"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      relay:
+        condition: service_healthy
+    environment:
+      PASTESPAN_DOMAIN: ${PASTESPAN_DOMAIN:?set PASTESPAN_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  relay_config:
+  caddy_data:
+  caddy_config:

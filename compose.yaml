@@ -2,9 +2,11 @@ services:
   relay:
     build: .
     restart: unless-stopped
-    command: ["serve", "--config", "/etc/clipx/relay.toml"]
+    command: ["serve", "--config", "/etc/pastespan/relay.toml"]
+    environment:
+      PASTESPAN_ADMIN_TOKEN: ${PASTESPAN_ADMIN_TOKEN:?set PASTESPAN_ADMIN_TOKEN in .env}
     volumes:
-      - ./config/relay.toml:/etc/clipx/relay.toml:ro
+      - relay_config:/etc/pastespan
     expose:
       - "8080"
     read_only: true
@@ -13,7 +15,7 @@ services:
     security_opt:
       - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "/usr/local/bin/pastespan-relay", "health", "--addr", "127.0.0.1:8080"]
       interval: 15s
       timeout: 3s
       retries: 5
@@ -26,7 +28,7 @@ services:
       relay:
         condition: service_healthy
     environment:
-      CLIPX_DOMAIN: ${CLIPX_DOMAIN:?set CLIPX_DOMAIN in .env}
+      PASTESPAN_DOMAIN: ${PASTESPAN_DOMAIN:?set PASTESPAN_DOMAIN in .env}
     ports:
       - "80:80"
       - "443:443"
@@ -37,5 +39,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  relay_config:
   caddy_data:
   caddy_config:

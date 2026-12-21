@@ -1,5 +1,5 @@
-# Example ClipX Relay configuration. Replace room ids and token hashes with output
-# from `clipx-relay gen-pair`; never put plaintext access tokens in this file.
+# Example PasteSpan Relay configuration. Replace room ids and token hashes with output
+# from `pastespan-relay gen-pair`; never put plaintext access tokens in this file.
 listen = "0.0.0.0:8080"
 
 heartbeat_interval_secs = 15

@@ -24,4 +24,4 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
       - name: Example config check
-        run: ./target/release/clipx-relay check-config --config config/relay.example.toml
+        run: ./target/release/pastespan-relay check-config --config config/relay.example.toml

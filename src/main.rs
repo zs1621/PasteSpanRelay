@@ -2,12 +2,16 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clipx_relay::config::Config;
-use clipx_relay::pair::{generate_mesh, generate_pair_with_listen};
-use clipx_relay::server::AppState;
+use pastespan_relay::config::Config;
+use pastespan_relay::pair::{generate_mesh, generate_pair_with_listen};
+use pastespan_relay::server::AppState;
 
 #[derive(Parser)]
-#[command(name = "clipx-relay", version, about = "ClipX binary WebSocket relay")]
+#[command(
+    name = "pastespan-relay",
+    version,
+    about = "PasteSpan binary WebSocket relay"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -24,6 +28,11 @@ enum Command {
     CheckConfig {
         #[arg(long, default_value = "relay.toml")]
         config: PathBuf,
+    },
+    /// Probe a running relay's /healthz endpoint (used by container/service health checks).
+    Health {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: std::net::SocketAddr,
     },
     /// Generate relay.toml (token hashes only) and two pairing files with plaintext tokens.
     GenPair {
@@ -72,6 +81,28 @@ async fn run() -> Result<(), String> {
             );
             Ok(())
         }
+        Command::Health { addr } => {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|e| format!("connect {addr}: {e}"))?;
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .map_err(|e| format!("write health request: {e}"))?;
+            let mut response = Vec::new();
+            stream
+                .read_to_end(&mut response)
+                .await
+                .map_err(|e| format!("read health response: {e}"))?;
+            let text = String::from_utf8_lossy(&response);
+            if text.starts_with("HTTP/1.1 200") && text.contains("\"status\":\"ok\"") {
+                println!("healthy: {addr}");
+                Ok(())
+            } else {
+                Err(format!("unhealthy response from {addr}"))
+            }
+        }
         Command::GenPair {
             ws_url,
             out_dir,
@@ -114,9 +145,24 @@ async fn run() -> Result<(), String> {
             let listener = tokio::net::TcpListener::bind(listen)
                 .await
                 .map_err(|e| format!("bind {listen}: {e}"))?;
-            let (router, state) = clipx_relay::router(cfg);
+            let admin = match std::env::var("PASTESPAN_ADMIN_TOKEN") {
+                Ok(raw) if !raw.trim().is_empty() => {
+                    let token = raw.trim();
+                    if token.len() < 16 {
+                        return Err("PASTESPAN_ADMIN_TOKEN must be at least 16 characters".into());
+                    }
+                    Some(pastespan_relay::AdminState::new(token, config.clone()))
+                }
+                _ => None,
+            };
+            let admin_enabled = admin.is_some();
+            let (router, state) = pastespan_relay::router_with_admin(cfg, admin);
             spawn_reload(config, state);
-            tracing::info!(%listen, "clipx-relay listening");
+            if admin_enabled {
+                tracing::info!(%listen, "pastespan-relay listening (self-host admin enabled)");
+            } else {
+                tracing::info!(%listen, "pastespan-relay listening");
+            }
             axum::serve(listener, router)
                 .await
                 .map_err(|e| format!("server: {e}"))

@@ -36,11 +36,11 @@ jobs:
       - name: Release build (static musl for Aliyun ECS)
         run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - name: Check example config
-        run: ./target/x86_64-unknown-linux-musl/release/clipx-relay check-config --config config/relay.example.toml
+        run: ./target/x86_64-unknown-linux-musl/release/pastespan-relay check-config --config config/relay.example.toml
       - uses: actions/upload-artifact@v4
         with:
-          name: clipx-relay-x86_64-linux-musl
-          path: target/x86_64-unknown-linux-musl/release/clipx-relay
+          name: pastespan-relay-x86_64-linux-musl
+          path: target/x86_64-unknown-linux-musl/release/pastespan-relay
       - name: Configure SSH
         run: |
           set -euo pipefail
@@ -52,21 +52,21 @@ jobs:
       - name: Deploy binary to Aliyun ECS
         run: |
           set -euo pipefail
-          BIN=target/x86_64-unknown-linux-musl/release/clipx-relay
+          BIN=target/x86_64-unknown-linux-musl/release/pastespan-relay
           scp -P "$ECS_PORT" -i ~/.ssh/deploy_key \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o StrictHostKeyChecking=yes \
-            "$BIN" "$ECS_USER@$ECS_HOST:/opt/pastespan-relay/clipx-relay.new"
+            "$BIN" "$ECS_USER@$ECS_HOST:/opt/pastespan-relay/pastespan-relay.new"
           ssh -p "$ECS_PORT" -i ~/.ssh/deploy_key \
             -o UserKnownHostsFile="$HOME/.ssh/known_hosts" -o StrictHostKeyChecking=yes \
             "$ECS_USER@$ECS_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
           install -d -m 755 /opt/pastespan-relay
           cd /opt/pastespan-relay
-          chown root:root clipx-relay.new
-          chmod 755 clipx-relay.new
-          ./clipx-relay.new check-config --config /etc/pastespan-relay/relay.toml
-          if [ -x clipx-relay ]; then cp -p clipx-relay clipx-relay.prev; fi
-          mv -f clipx-relay.new clipx-relay
+          chown root:root pastespan-relay.new
+          chmod 755 pastespan-relay.new
+          ./pastespan-relay.new check-config --config /etc/pastespan-relay/relay.toml
+          if [ -x pastespan-relay ]; then cp -p pastespan-relay pastespan-relay.prev; fi
+          mv -f pastespan-relay.new pastespan-relay
           systemctl restart pastespan-relay
           ok=0
           for i in $(seq 1 30); do
@@ -76,7 +76,7 @@ jobs:
           if [ "$ok" != 1 ]; then
             echo "relay health check failed; rolling back" >&2
             journalctl -u pastespan-relay -n 80 --no-pager >&2 || true
-            if [ -x clipx-relay.prev ]; then cp -p clipx-relay.prev clipx-relay; systemctl restart pastespan-relay || true; fi
+            if [ -x pastespan-relay.prev ]; then cp -p pastespan-relay.prev pastespan-relay; systemctl restart pastespan-relay || true; fi
             exit 1
           fi
           systemctl is-active --quiet pastespan-relay

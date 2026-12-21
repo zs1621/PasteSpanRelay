@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::MissedTickBehavior;
 
+use crate::admin::AdminState;
 use crate::config::{constant_time_eq, hash_token, Config};
 
 const CLOSE_BINARY_ONLY: u16 = 1003;
@@ -44,15 +45,40 @@ pub struct AppState {
     config: Arc<RwLock<Config>>,
     rooms: Arc<Mutex<HashMap<String, RoomRuntime>>>,
     next_conn_id: Arc<AtomicU64>,
+    admin: Option<AdminState>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
+        Self::new_with_admin(config, None)
+    }
+
+    pub(crate) fn new_with_admin(config: Config, admin: Option<AdminState>) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
             rooms: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
+            admin,
         }
+    }
+
+    pub(crate) fn admin_state(&self) -> Option<&AdminState> {
+        self.admin.as_ref()
+    }
+
+    pub(crate) fn config_snapshot(&self) -> Config {
+        self.config.read().expect("config lock poisoned").clone()
+    }
+
+    pub(crate) fn online_devices(&self, room_id: &str) -> Vec<String> {
+        let rooms = self.rooms.lock().expect("rooms lock poisoned");
+        let mut names: Vec<String> = rooms
+            .get(room_id)
+            .map(|room| room.active.iter().map(|c| c.device_name.clone()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Replace the live configuration after validation (used by SIGHUP reload) and close
@@ -71,10 +97,13 @@ impl AppState {
                 match config.find_room(room_id) {
                     Some(room) => {
                         runtime.active.retain(|conn| {
-                            let keep = room
-                                .devices
-                                .get(conn.device_idx)
-                                .is_some_and(|d| d.token_sha256 == conn.token_digest);
+                            let keep = room.devices.iter().any(|d| {
+                                d.name == conn.device_name
+                                    && constant_time_eq(
+                                        d.token_sha256.as_bytes(),
+                                        conn.token_digest.as_bytes(),
+                                    )
+                            });
                             if !keep {
                                 revoked.push(conn.kill.clone());
                             }
@@ -106,7 +135,6 @@ struct RoomRuntime {
 
 struct ActiveConnection {
     conn_id: u64,
-    device_idx: usize,
     device_name: String,
     token_digest: String,
     mode: EndpointMode,
@@ -116,7 +144,6 @@ struct ActiveConnection {
 
 struct Auth {
     room_id: String,
-    device_idx: usize,
     device_name: String,
     token_digest: String,
 }
@@ -127,11 +154,17 @@ struct WsQuery {
 }
 
 pub fn router(config: Config) -> (Router, AppState) {
-    let state = AppState::new(config);
+    router_with_admin(config, None)
+}
+
+/// Build the router with an optional authenticated self-host admin API/UI.
+pub fn router_with_admin(config: Config, admin: Option<AdminState>) -> (Router, AppState) {
+    let state = AppState::new_with_admin(config, admin);
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/ws", get(ws_handler_v1))
         .route("/v2/ws", get(ws_handler_v2))
+        .merge(crate::admin::routes())
         .fallback(not_found)
         .with_state(state.clone());
     (router, state)
@@ -155,7 +188,7 @@ pub async fn serve_with_state(
 async fn healthz() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
-        "service": "clipx-relay",
+        "service": "pastespan-relay",
         "version": env!("CARGO_PKG_VERSION")
     }))
 }
@@ -215,15 +248,13 @@ fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<
     let digest = hash_token(token);
     let config = state.config.read().ok()?;
     let room = config.find_room(room_id)?;
-    let (device_idx, device_name) = room
+    let device_name = room
         .devices
         .iter()
-        .enumerate()
-        .find(|(_, d)| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))
-        .map(|(idx, device)| (idx, device.name.clone()))?;
+        .find(|d| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))
+        .map(|device| device.name.clone())?;
     Some(Auth {
         room_id: room.id.clone(),
-        device_idx,
         device_name,
         token_digest: digest,
     })
@@ -364,7 +395,7 @@ fn register_connection(
         .read()
         .map(|cfg| {
             cfg.find_room(&auth.room_id).is_some_and(|room| {
-                let device_ok = room.devices.get(auth.device_idx).is_some_and(|device| {
+                let device_ok = room.devices.iter().any(|device| {
                     device.name == auth.device_name
                         && constant_time_eq(
                             device.token_sha256.as_bytes(),
@@ -390,7 +421,11 @@ fn register_connection(
     if room.active.iter().any(|c| c.mode != mode) {
         return Err((CLOSE_POLICY, "room is already using another endpoint mode"));
     }
-    if room.active.iter().any(|c| c.device_idx == auth.device_idx) {
+    if room
+        .active
+        .iter()
+        .any(|c| c.device_name == auth.device_name)
+    {
         return Err((CLOSE_DUPLICATE_DEVICE, "device already connected"));
     }
     if room.active.len() >= crate::config::MAX_DEVICES_PER_ROOM {
@@ -399,7 +434,6 @@ fn register_connection(
     let new_tx = tx.clone();
     room.active.push(ActiveConnection {
         conn_id,
-        device_idx: auth.device_idx,
         device_name: auth.device_name.clone(),
         token_digest: auth.token_digest.clone(),
         mode,
@@ -680,19 +714,16 @@ mod tests {
         let (tx3, _rx3) = mpsc::channel(4);
         let auth0 = Auth {
             room_id: room_id.clone(),
-            device_idx: 0,
             device_name: "a".into(),
             token_digest: "0".repeat(64),
         };
         let auth1 = Auth {
             room_id: room_id.clone(),
-            device_idx: 1,
             device_name: "b".into(),
             token_digest: "1".repeat(64),
         };
         let bad = Auth {
             room_id: "x".repeat(43),
-            device_idx: 0,
             device_name: "a".into(),
             token_digest: "0".repeat(64),
         };
@@ -776,7 +807,6 @@ mod tests {
         for (idx, (name, tx)) in [("a", ta), ("b", tb), ("c", tc)].into_iter().enumerate() {
             let auth = Auth {
                 room_id: room_id.clone(),
-                device_idx: idx,
                 device_name: name.into(),
                 token_digest: format!("{idx}").repeat(64),
             };

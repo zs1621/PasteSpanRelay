@@ -1,6 +1,6 @@
-# ClipX Relay
+# PasteSpan Relay
 
-A small, single-instance, zero-storage Rust relay for ClipX. It accepts authenticated WebSocket
+A small, single-instance, zero-storage Rust relay for PasteSpan. It accepts authenticated WebSocket
 connections, enforces two online devices per room, and transparently forwards **binary** frames
 between those two devices. It contains no client code, no payload logging, and no private paths.
 
@@ -34,7 +34,7 @@ Requirements: Rust 1.99.1 (or the Docker image). From this `relay/` directory:
 
 ```sh
 cargo build --release
-./target/release/clipx-relay gen-pair \
+./target/release/pastespan-relay gen-pair \
   --ws-url wss://relay.example.com/v1/ws \
   --out-dir ./pairing
 ```
@@ -56,7 +56,7 @@ To put more than two devices in one room, pass `--devices` with 2–32 unique na
 `/v2/ws` endpoint:
 
 ```sh
-./target/release/clipx-relay gen-pair \
+./target/release/pastespan-relay gen-pair \
   --ws-url wss://relay.example.com/v2/ws \
   --devices mac,windows,android \
   --out-dir ./pairing
@@ -73,46 +73,54 @@ never reads payloads. Legacy v1 two-device rooms and `/v1/ws` continue to work u
 Validate and run locally:
 
 ```sh
-./target/release/clipx-relay check-config --config config/relay.example.toml
-./target/release/clipx-relay serve --config pairing/relay.toml
+./target/release/pastespan-relay check-config --config config/relay.example.toml
+./target/release/pastespan-relay serve --config pairing/relay.toml
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-## Public deployment with HTTPS (Docker Compose + Caddy)
+## Self-hosted Beta (one-command Docker Compose + Caddy)
 
-1. Point DNS for your hostname at the server; open inbound TCP 80/443 and UDP 443.
-2. Copy a generated `relay.toml` to `config/relay.toml` (or edit the example placeholders with
-   `gen-pair` output). Do not commit real configs or pairing files.
-3. Create `.env` from `.env.example` and set `CLIPX_DOMAIN=relay.example.com`.
-4. Run:
+The recommended self-hosted Beta path includes a browser admin UI at `/admin`:
 
 ```sh
-docker compose up -d --build
-docker compose ps
-curl -fsS https://relay.example.com/healthz
+cd relay
+./scripts/selfhost-up.sh relay.example.com
 ```
 
-Caddy obtains and renews TLS certificates automatically. The relay container is not published
-directly; only Caddy exposes ports. The container runs as UID 10001 with a read-only root
-filesystem and dropped capabilities.
+Prerequisites: a host with Docker Compose v2, DNS for the hostname, and inbound TCP 80/443 +
+UDP 443 open. The script writes a random admin token to `.env` (mode 600), builds and starts
+relay + Caddy, waits for health, and prints the admin URL/token. Caddy obtains and renews TLS
+certificates automatically; only Caddy exposes ports. The relay runs as UID 10001 with a
+read-only root filesystem and dropped capabilities.
 
-### Revoking a device token
+Open `https://relay.example.com/admin`, enter the admin token, create a room with device names
+(for example `mac,windows,android`), and download each `device-<name>.toml` or scan/copy its
+`pastespan://pair?data=...` QR/link. Plaintext device tokens are returned once and only SHA-256
+digests are written to the bind-mounted volume `relay_config`; add/remove device and regenerate
+pairing rotate the room's tokens and immediately invalidate old pairing files. Android scans the
+QR link directly; Windows/macOS download the TOML into their data directory.
 
-Edit `config/relay.toml`: remove the device's `token_sha256` / rotate it to a new digest (or
-replace the room). Reload without downtime:
+Step-by-step guide, backup/troubleshooting, and limitations: [`docs/SELFHOST.md`](docs/SELFHOST.md).
+
+### CLI alternative and manual revocation
+
+Without the admin UI, generate `relay.toml` + pairing files via `gen-pair`, mount your config
+read-only, and reload with `SIGHUP` after editing/removing a device token hash:
 
 ```sh
 docker compose exec relay kill -HUP 1
-# or: docker compose restart relay
 ```
 
-New connections using the revoked token are rejected with HTTP 401, and active connections
-using a removed/rotated digest are closed with WebSocket close code `4001`; the peer stays
-online and can reconnect after receiving a new pairing file.
+New connections using a revoked token get HTTP 401, and active connections using a removed or
+rotated digest close with WebSocket code `4001`. The peer stays online. Real `relay.toml` configs
+and pairing files are gitignored; never commit tokens. Note that the default Compose file now uses
+the `relay_config` named volume and requires `PASTESPAN_ADMIN_TOKEN`; customize `compose.yaml` if
+you prefer a read-only host bind mount.
 
 ## Configuration reference
 
-See [`config/relay.example.toml`](config/relay.example.toml).
+See [`config/relay.example.toml`](config/relay.example.toml) for CLI-generated configs and
+[`config/selfhost.toml`](config/selfhost.toml) for the initial empty-room self-hosted volume.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -137,7 +145,7 @@ gitignored `CICD.md`; no secrets or pairing files are committed.
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (v1 legacy and v2 routed multi-device framing, pairing files, presence and close codes).
 
-- `GET /healthz` → `200` JSON `{"status":"ok","service":"clipx-relay","version":"0.1.0"}`.
+- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.1.0"}`.
 - The Docker image and Compose service include a `curl` health check.
 
 ## Tests
@@ -147,7 +155,8 @@ cargo test --all-targets
 ```
 
 Integration tests use a real in-process axum server and `tokio-tungstenite` clients covering:
-health, bad credentials, binary forwarding in both directions, text rejection, duplicate device
+health, bad credentials, binary forwarding in both directions, text rejection, duplicate device,
+self-host admin auth/room creation/pairing issuance/token rotation/device removal/deletion,
 and slot cleanup, no offline storage, oversized frames, rate limiting, heartbeat cleanup, config
 generation, and token revocation after reload.
 

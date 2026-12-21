@@ -122,9 +122,8 @@ impl Config {
                 "max_outbound_queue must be 1..=1024".into(),
             ));
         }
-        if self.rooms.is_empty() {
-            return Err(ConfigError::Invalid("at least one room is required".into()));
-        }
+        // An empty room list is valid for a fresh self-hosted deployment; the admin interface
+        // creates rooms on demand. Requests for unknown rooms are rejected with HTTP 401.
         let mut room_ids = HashSet::new();
         let mut token_hashes = HashSet::new();
         for room in &self.rooms {
