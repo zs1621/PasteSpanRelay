@@ -21,11 +21,18 @@
 | 平台 | 导入方法 |
 | --- | --- |
 | **Android** | 用系统相机/二维码扫描器扫描该设备的二维码，系统会打开 `pastespan://pair?data=...`，PasteSpan 自动导入。也可复制“配对链接”粘贴到 App 的 **导入配对** 输入框，或直接粘贴 TOML。 |
-| **Windows** | 下载 `device-windows.toml`，保存到数据目录为 `pairing.toml`：默认是 `pastespan.exe` 同级的 `PasteSpanData\pairing.toml`，若便携目录不可写则使用窗口底部显示的 `%LOCALAPPDATA%\PasteSpan\pairing.toml`。然后重启 PasteSpan。 |
-| **macOS** | 下载 `device-mac.toml`，保存为 `~/Library/Application Support/PasteSpan/pairing.toml`，然后重启 PasteSpan。也可用客户端 `--config <文件路径>` 直接指定。 |
+| **Windows** | 方式一（文件）：下载 `device-windows.toml`，保存到数据目录为 `pairing.toml`：默认是 `pastespan.exe` 同级的 `PasteSpanData\pairing.toml`，若便携目录不可写则使用窗口底部显示的 `%LOCALAPPDATA%\PasteSpan\pairing.toml`，然后重启 PasteSpan。方式二（粘贴）：历史窗口点 **导入配对**，粘贴管理台复制的配对链接或 TOML 文本后点 **导入链接或 TOML**；导入后自动重连并刷新待确认对端。方式三（命令行）：`pastespan.exe --pair-link "<配对链接>"`（可选的手动 HKCU 协议注册见 Windows README，不会自动修改注册表）。 |
+| **macOS** | 方式一（文件）：下载 `device-mac.toml`，保存为 `~/Library/Application Support/PasteSpan/pairing.toml`，然后重启 PasteSpan；也可用客户端 `--config <文件路径>` 直接指定。方式二（粘贴）：历史窗口点 **导入配对**，粘贴配对链接或 TOML 文本后导入。方式三（链接）：App 包已声明 `pastespan` URL scheme，可直接用系统打开 `pastespan://pair?data=...` 链接（或命令行 `--pair-link "<配对链接>"`），导入后自动重连并刷新待确认对端。 |
 
 配对文件包含访问令牌，请勿发到聊天群、Issue 或上传公共网盘。设备名必须与第 1 步创建房间时的名字
 对应（例如 Windows 用 `device-windows.toml`，macOS 用 `device-mac.toml`）。
+
+桌面端说明：Windows/macOS 没有摄像头，不能直接扫屏幕上的二维码；可用手机相机或任意二维码扫描器扫描
+**该桌面设备** 的二维码，再把得到的 `pastespan://pair?data=...` 链接通过本人设备间渠道发到电脑粘贴，
+或直接在管理台点 **复制配对链接**。链接和 TOML 一样包含明文设备令牌，只在生成时显示一次；不要截图、
+发群或上传公共网盘。桌面端导入同一房间（`room_id` 相同）的新链接/TOML 会保留已固定对端公钥，只有切换
+到不同房间才清除；新对端仍需核对 16 位核对码并点击 **确认 `<peer>`**。链接导入不会跳过核对码、pin/`KeyMismatch`、
+隐私排除或暂停同步等校验。
 
 ## 第 3 步：启动客户端，核对并确认对端
 
@@ -36,8 +43,11 @@
    `android`、`windows`）。确认后对端公钥被固定，后续重连自动验证，无需重复确认。
 
 确认前不会发送或接受剪贴板内容。若覆盖所有在线对端后仍显示 `KeyMismatch`，说明该对端身份公钥与
-之前固定的不一致：确认是本人换机/重装后，在客户端清除对应旧对端公钥并重新确认新的核对码；不要
-直接关闭校验或分享私钥。
+之前固定的不一致：确认是本人换机/重装后，点击该对端旁的 **解除旧公钥并重新配对 `<peer>`**
+（macOS/Windows 在历史窗口，Android 在顶部操作条），客户端只删除本机保存的该对端旧固定公钥并
+重新握手；不会删除本机设备身份、配对配置或其他对端的固定公钥。随后两端会显示新的 16 位核对码，
+请重新核对并分别点击 **确认 `<peer>`**；确认前不会发送或接受剪贴板内容。无需手工删除 Keychain /
+DPAPI 文件或卸载重装。不要直接关闭校验或分享私钥。
 
 ---
 
@@ -55,14 +65,19 @@
 发布与升级必须遵守以下兼容约定：
 
 1. **Android**：保持包名 `io.github.zs1621.pastespan`、相同发布签名密钥，`versionCode` 只递增；
-   发布包不能用每次 CI 新生成的调试签名覆盖正式安装，也不能改变身份 KeyStore 别名或应用私有
-   数据目录。升级用应用商店/系统安装器或 `adb install -r` 原地覆盖，不要先卸载。
+   发布构建从固定 release keystore 签名（CI 使用 `ANDROID_RELEASE_KEYSTORE_BASE64`、
+   `ANDROID_RELEASE_KEYSTORE_PASSWORD`、`ANDROID_RELEASE_KEY_ALIAS`、`ANDROID_RELEASE_KEY_PASSWORD`
+   仓库 Secrets；缺少时构建直接失败），禁止再用每次新生成的 debug key 覆盖正式安装，也不能改变
+   身份 KeyStore 别名或应用私有数据目录。升级用应用商店/系统安装器或 `adb install -r` 原地覆盖，
+   不要先卸载。
 2. **Windows**：只替换 `pastespan.exe`，保留同目录的 `PasteSpanData`（或 `%LOCALAPPDATA%\PasteSpan`）；
    不修改 DPAPI 文件格式和用户范围。
 3. **macOS**：替换 `Applications` 中 `.app` 即可；保持 Bundle ID 与 Keychain service 不变，不改变
    `~/Library/Application Support/PasteSpan` 数据路径。
 4. **协议兼容**：`pairing.toml` 的 `protocol_version`（v1/v2）、`room_id`、`device_name`、`token`、
    `devices` 字段保持向后兼容；新版本读取旧配置时不得自动删除或清空已有配对文件和 peer pin。
+   重新导入 `room_id` 相同的新配对配置（例如令牌轮换或字段兼容更新）时必须保留已固定的对端公钥；
+   只有切换到不同 `room_id` 或用户明确选择“解除旧公钥并重新配对”时才清除对应 pin。
    必须改变格式时提供只读旧格式 + 迁移流程，迁移成功前保留原文件。
 5. **发布验收**：每次客户端发版前，用“旧版本完成配对 → 原地覆盖安装新版本 → 不重新导入配对直接
    启动并同步”做冒烟测试；若因更换签名/包名/密钥存储导致身份丢失，视为发布事故而非用户重配问题。

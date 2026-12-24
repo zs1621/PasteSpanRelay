@@ -60,11 +60,11 @@ curl -fsS https://relay.example.com/healthz
 
 ### 导入客户端
 
-- **Android**：用系统相机或任意二维码扫描器扫描该设备的二维码。系统会打开 `pastespan://pair?data=...` 链接，PasteSpan 自动导入配对。也可以复制“配对链接”后在应用“导入配对”对话框粘贴，或直接粘贴配对 TOML。
-- **Windows**：下载 `device-<设备名>.toml`，放到应用数据目录（显示在窗口底部，默认是 `PasteSpanData\pairing.toml` 或 `%LOCALAPPDATA%\PasteSpan\pairing.toml`），重启 PasteSpan 并在两端核对 16 位核对码后点击确认。
-- **macOS**：下载 `device-<设备名>.toml` 放到 `~/Library/Application Support/PasteSpan/pairing.toml`，重启 PasteSpan，在两端核对核对码后确认对端。
+- **Android**：用系统相机或任意二维码扫描器扫描该设备的二维码。系统会打开 `pastespan://pair?data=...` 链接，PasteSpan 自动导入配对。也可以复制“配对链接”（或“复制配对链接”）后在应用“导入配对”对话框粘贴，或直接粘贴配对 TOML。
+- **Windows**：下载 `device-<设备名>.toml`，放到应用数据目录（显示在窗口底部，默认是 `PasteSpanData\pairing.toml` 或 `%LOCALAPPDATA%\PasteSpan\pairing.toml`）后重启；或在历史窗口点 **导入配对**，粘贴“复制配对链接”的链接或 TOML 文本；也可命令行运行 `pastespan.exe --pair-link "<配对链接>"`（可选的手动 HKCU 协议注册见 Windows README）。导入后自动重连，在两端核对 16 位核对码后点击确认。
+- **macOS**：下载 `device-<设备名>.toml` 放到 `~/Library/Application Support/PasteSpan/pairing.toml` 后重启；或在历史窗口点 **导入配对** 粘贴链接/TOML；App 包已声明 `pastespan` URL scheme，也可直接用系统打开 `pastespan://pair?data=...` 链接（或命令行 `--pair-link "<配对链接>"`）。导入后自动重连，在两端核对核对码后确认对端。
 
-二维码/链接包含敏感配对令牌：不要发到群聊、Issue 或截图中。配对成功后设备会固定对端公钥；重连时若公钥变化会显示 `KeyMismatch` 并阻止同步。
+桌面端没有摄像头，不能直接扫二维码：用手机扫码后把该桌面设备的配对链接发到电脑粘贴，或直接点管理台的“复制配对链接”。管理台二维码与“复制配对链接”对 Android 扫码和桌面端粘贴都使用同一个 `pastespan://pair?data=...` 格式；链接/TOML 包含敏感配对令牌且只在生成时显示一次，不要发到群聊、Issue、截图或公共网盘，也不要把含令牌的配对内容写给其他设备。桌面端同房间重新导入会保留已固定对端公钥，切换房间才清除；配对成功后设备会固定对端公钥，重连时若公钥变化会显示 `KeyMismatch` 并阻止同步。
 
 
 详细的三步配对流程（含 Android 扫码、Windows/macOS TOML 导入、核对码确认和更新不影响配对的保证）见 [PAIRING.md](PAIRING.md)。

@@ -61,10 +61,10 @@
     return data;
   }
 
-  async function copyText(text) {
+  async function copyText(text, okMessage = "已复制") {
     try {
       await navigator.clipboard.writeText(text);
-      showToast("已复制");
+      showToast(okMessage);
     } catch (_) {
       const area = document.createElement("textarea");
       area.value = text;
@@ -72,7 +72,7 @@
       area.style.opacity = "0";
       document.body.appendChild(area);
       area.select();
-      try { document.execCommand("copy"); showToast("已复制"); }
+      try { document.execCommand("copy"); showToast(okMessage); }
       catch (_) { showToast("复制失败，请手动选择文本", true); }
       area.remove();
     }
@@ -260,7 +260,8 @@
       linkInput.readOnly = true;
       linkInput.value = pairing.link;
       linkInput.addEventListener("focus", () => linkInput.select());
-      const copyLink = makeButton("复制链接", "secondary small", () => copyText(pairing.link));
+      const copyLink = makeButton("复制配对链接", "secondary small", () =>
+        copyText(pairing.link, "已复制配对链接（含设备令牌，请勿分享）"));
       linkRow.append(linkInput, copyLink);
 
       const actions = document.createElement("div");
@@ -268,7 +269,8 @@
       const download = makeButton("下载 TOML", "primary small", () => {
         downloadToml(pairing.device_name, pairing.toml);
       });
-      const copyToml = makeButton("复制 TOML", "secondary small", () => copyText(pairing.toml));
+      const copyToml = makeButton("复制 TOML", "secondary small", () =>
+        copyText(pairing.toml, "已复制 TOML（含设备令牌，请勿分享）"));
       actions.append(download, copyToml);
 
       const details = document.createElement("details");
