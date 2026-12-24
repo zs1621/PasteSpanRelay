@@ -1,5 +1,7 @@
 # PasteSpan Relay
 
+**English** | [简体中文](README.zh-CN.md)
+
 A small, single-instance, zero-storage Rust relay for PasteSpan. It accepts authenticated WebSocket
 connections, enforces two online devices per room, and transparently forwards **binary** frames
 between those two devices. It contains no client code, no payload logging, and no private paths.
@@ -100,10 +102,12 @@ digests are written to the bind-mounted volume `relay_config`; add/remove device
 pairing rotate the room's tokens and immediately invalidate old pairing files. Android scans the
 QR link directly; Windows/macOS download the TOML into their data directory.
 
-Step-by-step guide, backup/troubleshooting, and limitations: [`docs/SELFHOST.md`](docs/SELFHOST.md).
-Three-step client pairing guide and update-compatibility guarantees: [`docs/PAIRING.md`](docs/PAIRING.md).
+Step-by-step guide, backup/troubleshooting, and limitations (currently in Chinese): [`docs/SELFHOST.md`](docs/SELFHOST.md).
+Three-step client pairing guide and update-compatibility guarantees (currently in Chinese): [`docs/PAIRING.md`](docs/PAIRING.md).
 
 ### Cloud and Kubernetes one-command deployment
+
+The deployment templates are language-neutral; the linked deployment guides are currently in Chinese.
 
 - **AWS EC2 (CloudFormation)**: [`deploy/aws/README.md`](deploy/aws/README.md) and
   `deploy/aws/cloudformation-ec2.yaml` create an EC2 instance, security group, SSM role and run
