@@ -72,6 +72,12 @@ to confirm each peer's fingerprint separately. The relay routes each encrypted f
 the addressed peer and sends small online/offline presence frames; it remains storage-free and
 never reads payloads. Legacy v1 two-device rooms and `/v1/ws` continue to work unchanged.
 
+Clients supporting protocol v3 append `&caps=3` to their v2 WebSocket URL. Only between
+`caps >= 3` connections the relay adds the presence event `V2_PRESENCE_CAPS = 0x04`
+(`kind=3`, `sender="relay"`, payload `[0x04] + <device_name>`, always queued before the matching
+`ONLINE` event). Legacy clients omit `caps`, keep the 0.2.0 presence behavior, and never receive
+`0x04`. The relay version is `0.3.0`.
+
 Validate and run locally:
 
 ```sh
@@ -98,9 +104,37 @@ read-only root filesystem and dropped capabilities.
 Open `https://relay.example.com/admin`, enter the admin token, create a room with device names
 (for example `mac,windows,android`), and download each `device-<name>.toml` or scan/copy its
 `pastespan://pair?data=...` QR/link. Plaintext device tokens are returned once and only SHA-256
-digests are written to the bind-mounted volume `relay_config`; add/remove device and regenerate
-pairing rotate the room's tokens and immediately invalidate old pairing files. Android scans the
-QR link directly; Windows/macOS download the TOML into their data directory.
+digests are written to the bind-mounted volume `relay_config`; admin add/remove device and
+regenerate pairing keep their 0.2.0 behavior in 0.3.0 (they rotate the room's tokens and
+immediately invalidate old pairing files). Android scans the QR link directly; Windows/macOS
+download the TOML into their data directory.
+
+### Self-service device invite (`POST /v2/invite`, protocol v3)
+
+New desktop clients (macOS/Windows) offer **Add device**: they call `POST /v2/invite` with their
+own device token (`Authorization: Bearer <device token>`) and body
+`{"device_name":"phone-ab12","relay_url":"wss://relay.example.com/v2/ws"}`. The relay adds only
+the new device with a fresh random token, persists the config atomically (`0600`) without
+rotating existing device tokens or closing existing connections, and returns once:
+`{room_id, relay_url, device_name, devices, token, toml, expires_at}` with
+`Cache-Control: no-store`. The response header `X-Content-Type-Options: nosniff` is always set.
+
+- Unclaimed invites expire after 10 minutes (`expires_at = now + 600`); a per-room cap of 8
+  pending invites returns `429`. Invalid name/duplicate/room full/invalid `relay_url` return
+  `400`, missing/unknown token `401`; all errors are `{"error":"..."}` and never echo tokens.
+- The new device claims the invite by completing `/v2/ws` registration with its new token; a
+  background sweep (about every 10s) removes expired unclaimed devices from the config while
+  keeping rooms at two or more devices. Pending records are in-memory only; after a restart an
+  unclaimed device already written to the config remains until removed via `/admin` or replaced
+  by inviting a new name.
+- Existing clients are unaffected and never receive `0x04`, but older clients do not discover
+  invited devices (upgrade room devices to a v3-capable build); an old relay ignores `caps` and
+  returns 404 for `/v2/invite`. The client QR payload (`pastespan://invite?data=...`) embeds the
+  pairing TOML, inviter key, one-time PSK and `expires_at`; the relay never sees the PSK.
+  QR pairing verifies the inviter↔new-device pair automatically; other pairs use a 6-digit
+  verification code between two v3 peers (legacy 16-hex code with old peers).
+- Detailed endpoint/error/compatibility notes: [`docs/PROTOCOL.md`](docs/PROTOCOL.md) and
+  [`docs/PAIRING.md`](docs/PAIRING.md).
 
 Step-by-step guide, backup/troubleshooting, and limitations (currently in Chinese): [`docs/SELFHOST.md`](docs/SELFHOST.md).
 Three-step client pairing guide and update-compatibility guarantees (currently in Chinese): [`docs/PAIRING.md`](docs/PAIRING.md).
@@ -164,7 +198,7 @@ gitignored `CICD.md`; no secrets or pairing files are committed.
 
 See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) (v1 legacy and v2 routed multi-device framing, pairing files, presence and close codes).
 
-- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.2.0"}`.
+- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.3.0"}`.
 - The Docker image and Compose service include a `curl` health check.
 
 ## Tests
@@ -176,8 +210,10 @@ cargo test --all-targets
 Integration tests use a real in-process axum server and `tokio-tungstenite` clients covering:
 health, bad credentials, binary forwarding in both directions, text rejection, duplicate device,
 self-host admin auth/room creation/pairing issuance/token rotation/device removal/deletion,
-and slot cleanup, no offline storage, oversized frames, rate limiting, heartbeat cleanup, config
-generation, and token revocation after reload.
+`POST /v2/invite` auth/validation/pending cap/atomic persistence without admin enabled,
+pending claim and expiry GC, `caps=3` presence (`0x04 CAPS` before `ONLINE`, legacy clients never
+receiving `0x04`), and slot cleanup, no offline storage, oversized frames, rate limiting,
+heartbeat cleanup, config generation, and token revocation after reload.
 
 If `cargo` is unavailable locally, run `./scripts/validate.sh`; it reports that the Rust toolchain
 is missing and exits non-zero rather than claiming validation passed. The included CI workflow

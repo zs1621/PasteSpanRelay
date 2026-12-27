@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_DEVICES_PER_ROOM: usize = 32;
 
@@ -193,6 +193,41 @@ pub fn valid_room_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Validate a single device name: 1..=64 ASCII characters of `[A-Za-z0-9_.-]`, not `relay`.
+pub fn valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "relay"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Persist the relay configuration atomically with mode 0600 (temporary file + rename).
+pub fn write_config_atomic(path: &Path, config: &Config) -> Result<(), String> {
+    let rendered =
+        toml::to_string_pretty(config).map_err(|e| format!("serialize relay config: {e}"))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create config directory {}: {e}", parent.display()))?;
+        }
+    }
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(".tmp");
+    let temp_path = PathBuf::from(temp_name);
+    std::fs::write(&temp_path, rendered.as_bytes())
+        .map_err(|e| format!("write temporary relay config: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod relay config: {e}"))?;
+    }
+    std::fs::rename(&temp_path, path).map_err(|e| format!("replace relay config: {e}"))?;
+    Ok(())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

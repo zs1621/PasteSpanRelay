@@ -151,13 +151,14 @@ async fn run() -> Result<(), String> {
                     if token.len() < 16 {
                         return Err("PASTESPAN_ADMIN_TOKEN must be at least 16 characters".into());
                     }
-                    Some(pastespan_relay::AdminState::new(token, config.clone()))
+                    Some(pastespan_relay::AdminState::new(token))
                 }
                 _ => None,
             };
             let admin_enabled = admin.is_some();
-            let (router, state) = pastespan_relay::router_with_admin(cfg, admin);
-            spawn_reload(config, state);
+            let (router, state) = pastespan_relay::router_with_admin(cfg, admin, config.clone());
+            spawn_reload(config, state.clone());
+            spawn_invite_gc(state);
             if admin_enabled {
                 tracing::info!(%listen, "pastespan-relay listening (self-host admin enabled)");
             } else {
@@ -168,6 +169,23 @@ async fn run() -> Result<(), String> {
                 .map_err(|e| format!("server: {e}"))
         }
     }
+}
+
+/// Periodically remove expired, unclaimed self-invited devices from the relay configuration.
+fn spawn_invite_gc(state: AppState) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so the sweep runs every ~10s after startup.
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let removed = state.gc_expired_invites();
+            if removed > 0 {
+                tracing::info!(removed, "expired pending invites cleaned up");
+            }
+        }
+    });
 }
 
 #[cfg(unix)]

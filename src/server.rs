@@ -7,6 +7,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::MissedTickBehavior;
 
 use crate::admin::AdminState;
-use crate::config::{constant_time_eq, hash_token, Config};
+use crate::config::{constant_time_eq, hash_token, write_config_atomic, Config};
 
 const CLOSE_BINARY_ONLY: u16 = 1003;
 const CLOSE_POLICY: u16 = 1008;
@@ -33,6 +34,29 @@ const V2_KIND_PRESENCE: u8 = 3;
 const V2_MAX_DEVICE_NAME_BYTES: usize = 64;
 const PRESENCE_ONLINE: u8 = 1;
 const PRESENCE_OFFLINE: u8 = 2;
+pub(crate) const V2_PRESENCE_CAPS: u8 = 0x04;
+const V2_CAPS_V3: u32 = 3;
+
+/// Self-invite (QR add-device) lifetime and per-room concurrent pending cap.
+pub const INVITE_TTL_SECS: u64 = 600;
+pub const MAX_PENDING_INVITES_PER_ROOM: usize = 8;
+
+type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+fn system_now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInvite {
+    pub(crate) room_id: String,
+    pub(crate) device_name: String,
+    pub(crate) token_digest: String,
+    pub(crate) expires_at: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointMode {
@@ -46,24 +70,60 @@ pub struct AppState {
     rooms: Arc<Mutex<HashMap<String, RoomRuntime>>>,
     next_conn_id: Arc<AtomicU64>,
     admin: Option<AdminState>,
+    config_path: Arc<PathBuf>,
+    write_lock: Arc<Mutex<()>>,
+    pending_invites: Arc<Mutex<HashMap<(String, String), PendingInvite>>>,
+    clock: Arc<RwLock<ClockFn>>,
 }
 
 impl AppState {
     pub fn new(config: Config) -> Self {
-        Self::new_with_admin(config, None)
+        Self::new_with_admin(config, None, PathBuf::from("relay.toml"))
     }
 
-    pub(crate) fn new_with_admin(config: Config, admin: Option<AdminState>) -> Self {
+    pub(crate) fn new_with_admin(
+        config: Config,
+        admin: Option<AdminState>,
+        config_path: PathBuf,
+    ) -> Self {
         Self {
             config: Arc::new(RwLock::new(config)),
             rooms: Arc::new(Mutex::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             admin,
+            config_path: Arc::new(config_path),
+            write_lock: Arc::new(Mutex::new(())),
+            pending_invites: Arc::new(Mutex::new(HashMap::new())),
+            clock: Arc::new(RwLock::new(Arc::new(system_now_unix_secs))),
         }
     }
 
     pub(crate) fn admin_state(&self) -> Option<&AdminState> {
         self.admin.as_ref()
+    }
+
+    pub(crate) fn config_path(&self) -> &Path {
+        self.config_path.as_path()
+    }
+
+    pub(crate) fn lock_config_write(&self) -> Result<std::sync::MutexGuard<'_, ()>, ()> {
+        self.write_lock.lock().map_err(|_| ())
+    }
+
+    pub(crate) fn pending_invites_lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, HashMap<(String, String), PendingInvite>>, ()> {
+        self.pending_invites.lock().map_err(|_| ())
+    }
+
+    pub fn now_unix_secs(&self) -> u64 {
+        let clock = self.clock.read().expect("clock lock poisoned").clone();
+        clock()
+    }
+
+    /// Test helper: replace the clock used for invite expiry decisions.
+    pub fn set_invite_clock(&self, clock: impl Fn() -> u64 + Send + Sync + 'static) {
+        *self.clock.write().expect("clock lock poisoned") = Arc::new(clock);
     }
 
     pub(crate) fn config_snapshot(&self) -> Config {
@@ -126,6 +186,141 @@ impl AppState {
     pub fn room_count(&self) -> usize {
         self.rooms.lock().map(|r| r.len()).unwrap_or(0)
     }
+
+    /// True when the credential matches a pending self-invite that is past its TTL.
+    pub(crate) fn pending_invite_expired(
+        &self,
+        room_id: &str,
+        device_name: &str,
+        token_digest: &str,
+    ) -> bool {
+        let now = self.now_unix_secs();
+        let pending = self
+            .pending_invites
+            .lock()
+            .expect("pending invites lock poisoned");
+        pending
+            .get(&(room_id.to_string(), device_name.to_string()))
+            .is_some_and(|entry| {
+                constant_time_eq(entry.token_digest.as_bytes(), token_digest.as_bytes())
+                    && now > entry.expires_at
+            })
+    }
+
+    fn claim_pending_invite(&self, room_id: &str, device_name: &str, token_digest: &str) {
+        let mut pending = self
+            .pending_invites
+            .lock()
+            .expect("pending invites lock poisoned");
+        let key = (room_id.to_string(), device_name.to_string());
+        if pending.get(&key).is_some_and(|entry| {
+            constant_time_eq(entry.token_digest.as_bytes(), token_digest.as_bytes())
+        }) {
+            pending.remove(&key);
+        }
+    }
+
+    pub fn pending_invite_count(&self) -> usize {
+        self.pending_invites
+            .lock()
+            .map(|pending| pending.len())
+            .unwrap_or(0)
+    }
+
+    /// Remove expired, unclaimed self-invited devices from the persisted and live config.
+    /// Never removes a device if doing so would leave a room with fewer than two devices.
+    pub fn gc_expired_invites(&self) -> usize {
+        let now = self.now_unix_secs();
+        let expired: Vec<PendingInvite> = {
+            let pending = self
+                .pending_invites
+                .lock()
+                .expect("pending invites lock poisoned");
+            pending
+                .values()
+                .filter(|entry| now > entry.expires_at)
+                .cloned()
+                .collect()
+        };
+        if expired.is_empty() {
+            return 0;
+        }
+        let Ok(_guard) = self.write_lock.lock() else {
+            return 0;
+        };
+        let mut config = self.config_snapshot();
+        let mut removable: Vec<PendingInvite> = Vec::new();
+        let mut stale: Vec<PendingInvite> = Vec::new();
+        for entry in &expired {
+            let Some(room) = config.rooms.iter().find(|r| r.id == entry.room_id) else {
+                stale.push(entry.clone());
+                continue;
+            };
+            match room
+                .devices
+                .iter()
+                .find(|device| device.name == entry.device_name)
+            {
+                Some(device)
+                    if constant_time_eq(
+                        device.token_sha256.as_bytes(),
+                        entry.token_digest.as_bytes(),
+                    ) =>
+                {
+                    if room.devices.len() > 2 {
+                        removable.push(entry.clone());
+                    }
+                    // Otherwise keep the pending entry and device: removing would violate the
+                    // >=2 devices invariant for a room.
+                }
+                _ => stale.push(entry.clone()),
+            }
+        }
+        let mut cleared: Vec<PendingInvite> = stale;
+        if !removable.is_empty() {
+            for entry in &removable {
+                if let Some(room) = config.rooms.iter_mut().find(|r| r.id == entry.room_id) {
+                    if let Some(pos) = room.devices.iter().position(|device| {
+                        device.name == entry.device_name
+                            && constant_time_eq(
+                                device.token_sha256.as_bytes(),
+                                entry.token_digest.as_bytes(),
+                            )
+                    }) {
+                        if room.devices.len() > 2 {
+                            room.devices.remove(pos);
+                        }
+                    }
+                }
+            }
+            if config.validate().is_ok() && write_config_atomic(self.config_path(), &config).is_ok()
+            {
+                self.replace_config(config);
+                cleared.extend(removable);
+            }
+        }
+        if cleared.is_empty() {
+            return 0;
+        }
+        let mut pending = self
+            .pending_invites
+            .lock()
+            .expect("pending invites lock poisoned");
+        let mut removed_count = 0;
+        for entry in cleared {
+            let key = (entry.room_id, entry.device_name);
+            if pending.get(&key).is_some_and(|current| {
+                constant_time_eq(
+                    current.token_digest.as_bytes(),
+                    entry.token_digest.as_bytes(),
+                )
+            }) {
+                pending.remove(&key);
+                removed_count += 1;
+            }
+        }
+        removed_count
+    }
 }
 
 #[derive(Default)]
@@ -138,32 +333,52 @@ struct ActiveConnection {
     device_name: String,
     token_digest: String,
     mode: EndpointMode,
+    caps: u32,
     tx: mpsc::Sender<Vec<u8>>,
     kill: Arc<Notify>,
 }
 
-struct Auth {
-    room_id: String,
-    device_name: String,
-    token_digest: String,
+pub(crate) struct Auth {
+    pub(crate) room_id: String,
+    pub(crate) device_name: String,
+    pub(crate) token_digest: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct WsQuery {
     room: String,
+    #[serde(default)]
+    caps: Option<String>,
+}
+
+impl WsQuery {
+    fn caps_version(&self) -> u32 {
+        parse_caps(self.caps.as_deref())
+    }
+}
+
+fn parse_caps(raw: Option<&str>) -> u32 {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .map(|value| value.min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
 }
 
 pub fn router(config: Config) -> (Router, AppState) {
-    router_with_admin(config, None)
+    router_with_admin(config, None, PathBuf::from("relay.toml"))
 }
 
 /// Build the router with an optional authenticated self-host admin API/UI.
-pub fn router_with_admin(config: Config, admin: Option<AdminState>) -> (Router, AppState) {
-    let state = AppState::new_with_admin(config, admin);
+pub fn router_with_admin(
+    config: Config,
+    admin: Option<AdminState>,
+    config_path: PathBuf,
+) -> (Router, AppState) {
+    let state = AppState::new_with_admin(config, admin, config_path);
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/ws", get(ws_handler_v1))
         .route("/v2/ws", get(ws_handler_v2))
+        .merge(crate::invite::routes())
         .merge(crate::admin::routes())
         .fallback(not_found)
         .with_state(state.clone());
@@ -226,6 +441,15 @@ async fn ws_handler(
         Some(auth) => auth,
         None => return (StatusCode::UNAUTHORIZED, "unauthorized").into_response(),
     };
+    if state.pending_invite_expired(&auth.room_id, &auth.device_name, &auth.token_digest) {
+        let _ = state.gc_expired_invites();
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let caps = if mode == EndpointMode::V2 {
+        query.caps_version()
+    } else {
+        0
+    };
     let max_frame_bytes = state
         .config
         .read()
@@ -233,7 +457,7 @@ async fn ws_handler(
         .max_frame_bytes;
     ws.max_message_size(max_frame_bytes)
         .max_frame_size(max_frame_bytes)
-        .on_upgrade(move |socket| handle_socket(socket, state, auth, mode))
+        .on_upgrade(move |socket| handle_socket(socket, state, auth, caps, mode))
 }
 
 fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<Auth> {
@@ -260,7 +484,38 @@ fn authenticate(state: &AppState, headers: &HeaderMap, room_id: &str) -> Option<
     })
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mode: EndpointMode) {
+/// Authenticate a device token across every configured room (used by `POST /v2/invite`).
+pub(crate) fn authenticate_any_room(state: &AppState, headers: &HeaderMap) -> Option<Auth> {
+    let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let token = header.strip_prefix("Bearer ")?;
+    if token.len() < 16 || token.len() > 256 {
+        return None;
+    }
+    let digest = hash_token(token);
+    let config = state.config.read().ok()?;
+    for room in &config.rooms {
+        if let Some(device) = room
+            .devices
+            .iter()
+            .find(|d| constant_time_eq(d.token_sha256.as_bytes(), digest.as_bytes()))
+        {
+            return Some(Auth {
+                room_id: room.id.clone(),
+                device_name: device.name.clone(),
+                token_digest: digest,
+            });
+        }
+    }
+    None
+}
+
+async fn handle_socket(
+    socket: WebSocket,
+    state: AppState,
+    auth: Auth,
+    caps: u32,
+    mode: EndpointMode,
+) {
     let (limits, max_outbound) = {
         let cfg = state.config.read().expect("config lock poisoned");
         (
@@ -283,7 +538,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, auth: Auth, mode: End
     // does not make `rx.recv()` resolve to `None` before the kill notification sends close 4001.
     let _tx_keepalive = tx.clone();
 
-    if let Err(close) = register_connection(&state, &auth, conn_id, tx, kill.clone(), mode) {
+    if let Err(close) = register_connection(&state, &auth, conn_id, tx, kill.clone(), caps, mode) {
         let _ = send_close(&mut sink, close.0, close.1).await;
         return;
     }
@@ -388,8 +643,12 @@ fn register_connection(
     conn_id: u64,
     tx: mpsc::Sender<Vec<u8>>,
     kill: Arc<Notify>,
+    caps: u32,
     mode: EndpointMode,
 ) -> Result<(), (u16, &'static str)> {
+    if state.pending_invite_expired(&auth.room_id, &auth.device_name, &auth.token_digest) {
+        return Err((CLOSE_POLICY, "invite expired"));
+    }
     let configured = state
         .config
         .read()
@@ -416,47 +675,67 @@ fn register_connection(
             "device credential or endpoint mode not configured",
         ));
     }
-    let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
-    let room = rooms.entry(auth.room_id.clone()).or_default();
-    if room.active.iter().any(|c| c.mode != mode) {
-        return Err((CLOSE_POLICY, "room is already using another endpoint mode"));
-    }
-    if room
-        .active
-        .iter()
-        .any(|c| c.device_name == auth.device_name)
     {
-        return Err((CLOSE_DUPLICATE_DEVICE, "device already connected"));
-    }
-    if room.active.len() >= crate::config::MAX_DEVICES_PER_ROOM {
-        return Err((CLOSE_ROOM_FULL, "room full"));
-    }
-    let new_tx = tx.clone();
-    room.active.push(ActiveConnection {
-        conn_id,
-        device_name: auth.device_name.clone(),
-        token_digest: auth.token_digest.clone(),
-        mode,
-        tx,
-        kill,
-    });
-    if mode == EndpointMode::V2 {
-        for other in room.active.iter().filter(|c| c.conn_id != conn_id) {
-            if other.mode != EndpointMode::V2 {
-                continue;
+        let mut rooms = state.rooms.lock().expect("rooms lock poisoned");
+        let room = rooms.entry(auth.room_id.clone()).or_default();
+        if room.active.iter().any(|c| c.mode != mode) {
+            return Err((CLOSE_POLICY, "room is already using another endpoint mode"));
+        }
+        if room
+            .active
+            .iter()
+            .any(|c| c.device_name == auth.device_name)
+        {
+            return Err((CLOSE_DUPLICATE_DEVICE, "device already connected"));
+        }
+        if room.active.len() >= crate::config::MAX_DEVICES_PER_ROOM {
+            return Err((CLOSE_ROOM_FULL, "room full"));
+        }
+        let new_tx = tx.clone();
+        room.active.push(ActiveConnection {
+            conn_id,
+            device_name: auth.device_name.clone(),
+            token_digest: auth.token_digest.clone(),
+            mode,
+            caps,
+            tx,
+            kill,
+        });
+        if mode == EndpointMode::V2 {
+            let new_is_v3 = caps >= V2_CAPS_V3;
+            for other in room.active.iter().filter(|c| c.conn_id != conn_id) {
+                if other.mode != EndpointMode::V2 {
+                    continue;
+                }
+                if new_is_v3 && other.caps >= V2_CAPS_V3 {
+                    // Capability advertisement must be queued before the peer's ONLINE event.
+                    let _ = other.tx.try_send(build_presence(
+                        &other.device_name,
+                        V2_PRESENCE_CAPS,
+                        &auth.device_name,
+                    ));
+                    let _ = new_tx.try_send(build_presence(
+                        &auth.device_name,
+                        V2_PRESENCE_CAPS,
+                        &other.device_name,
+                    ));
+                }
+                let _ = other.tx.try_send(build_presence(
+                    &other.device_name,
+                    PRESENCE_ONLINE,
+                    &auth.device_name,
+                ));
+                let _ = new_tx.try_send(build_presence(
+                    &auth.device_name,
+                    PRESENCE_ONLINE,
+                    &other.device_name,
+                ));
             }
-            let _ = other.tx.try_send(build_presence(
-                &other.device_name,
-                PRESENCE_ONLINE,
-                &auth.device_name,
-            ));
-            let _ = new_tx.try_send(build_presence(
-                &auth.device_name,
-                PRESENCE_ONLINE,
-                &other.device_name,
-            ));
         }
     }
+    // A successful WebSocket registration claims a pending self-invite: the device becomes a
+    // regular long-lived room member and is no longer expired by the background sweep.
+    state.claim_pending_invite(&auth.room_id, &auth.device_name, &auth.token_digest);
     Ok(())
 }
 
@@ -676,6 +955,19 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn caps_query_parsing_defaults_invalid_to_zero() {
+        assert_eq!(parse_caps(None), 0);
+        assert_eq!(parse_caps(Some("3")), 3);
+        assert_eq!(parse_caps(Some("5")), 5);
+        assert_eq!(parse_caps(Some("0")), 0);
+        assert_eq!(parse_caps(Some("2")), 2);
+        assert_eq!(parse_caps(Some("abc")), 0);
+        assert_eq!(parse_caps(Some("")), 0);
+        assert_eq!(parse_caps(Some("-1")), 0);
+        assert_eq!(parse_caps(Some("3.0")), 0);
+    }
+
+    #[test]
     fn token_bucket_refills_and_caps() {
         let mut b = TokenBucket::new(10, 2);
         let t0 = Instant::now();
@@ -733,6 +1025,7 @@ mod tests {
             1,
             tx1,
             Arc::new(Notify::new()),
+            0,
             EndpointMode::V1,
         )
         .unwrap();
@@ -742,6 +1035,7 @@ mod tests {
             2,
             tx2.clone(),
             Arc::new(Notify::new()),
+            0,
             EndpointMode::V1
         )
         .is_err());
@@ -751,6 +1045,7 @@ mod tests {
             3,
             tx2,
             Arc::new(Notify::new()),
+            0,
             EndpointMode::V1,
         )
         .unwrap();
@@ -760,6 +1055,7 @@ mod tests {
             4,
             tx3.clone(),
             Arc::new(Notify::new()),
+            0,
             EndpointMode::V1
         )
         .is_err());
@@ -770,6 +1066,7 @@ mod tests {
             5,
             tx3,
             Arc::new(Notify::new()),
+            0,
             EndpointMode::V2
         )
         .is_err());
@@ -816,6 +1113,7 @@ mod tests {
                 10 + idx as u64,
                 tx,
                 Arc::new(Notify::new()),
+                0,
                 EndpointMode::V2,
             )
             .unwrap();
