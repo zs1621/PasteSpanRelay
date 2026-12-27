@@ -196,27 +196,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "pastespan-relay"
-version = "0.2.0"
-dependencies = [
- "axum",
- "base64",
- "clap",
- "futures-util",
- "hex",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tokio",
- "tokio-tungstenite 0.24.0",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -553,6 +532,27 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "pastespan-relay"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "base64",
+ "clap",
+ "futures-util",
+ "hex",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "percent-encoding"

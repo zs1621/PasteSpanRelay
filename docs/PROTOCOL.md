@@ -63,8 +63,9 @@ Close codes used by the relay:
 
 ## Frames — v2 (routed multi-device rooms)
 
-Connect to `/v2/ws?room=<room_id>` with `Authorization: Bearer <device_token>` as above. A room
-may have 2–32 configured devices. Each binary frame sent by a client is:
+Connect to `/v2/ws?room=<room_id>` (optionally `&caps=3`) with `Authorization: Bearer
+<device_token>` as above. A room may have 2–32 configured devices. Each binary frame sent by a
+client is:
 
 ```
 magic    4 bytes   "PSV2"
@@ -81,11 +82,64 @@ payload  remaining bytes (1..max_frame_bytes minus header)
 - Frames for an offline target are dropped (still no offline storage or replay). Queue overflow
   closes the sender with `1013`; malformed/spoofed frames close the sender with `1008`.
 - `kind = 3` is reserved for relay-generated presence control frames `sender = "relay"`:
-  payload is one byte (`1` = online, `2` = offline) followed by the UTF-8 device name. When a v2
-  device joins or leaves, the relay notifies the other active devices in the room and sends the
-  new device the current online roster. Clients use presence to reset/re-handshake with a peer;
-  presence frames are not forwarded from clients.
+  payload is one byte followed by the UTF-8 device name:
+  - `1` = online, `2` = offline. When a v2 device joins or leaves, the relay notifies the other
+    active devices in the room and sends the new device the current online roster. Clients use
+    presence to reset/re-handshake with a peer; presence frames are not forwarded from clients.
+  - `0x04` = `V2_PRESENCE_CAPS` (capability advertisement, "this device is online and supports
+    protocol v3"). It is exchanged **only between connections whose `/v2/ws` query includes
+    `caps >= 3`**: missing or non-numeric `caps` is treated as `0`; `caps=3` (or any value `>= 3`)
+    marks a v3 connection. Legacy connections never receive event `0x04`.
+- Presence ordering (v3 connections): when a v3 connection registers, for every other online v3
+  connection the relay queues `CAPS(new_device)` followed by `ONLINE(new_device)` to that peer,
+  and to the new connection queues `CAPS(peer)` followed by `ONLINE(peer)` for each online v3
+  peer (so `CAPS` always precedes `ONLINE` for the same device in the FIFO outbound queue).
+  Legacy `ONLINE`/`OFFLINE` events are still exchanged between all v2 connections (including
+  old clients); only `0x04` is capability-gated. No `CAPS` revocation is sent on disconnect
+  (clients cache peer capabilities for the lifetime of their process/connection). Clients that
+  do not understand `0x04` ignore unknown presence events safely.
 - The relay still never inspects or logs payloads; only routing metadata is parsed in memory.
+
+### Device self-invite (protocol v3, `POST /v2/invite`)
+
+A device holding a valid room token may add one new device without rotating any existing token.
+Same listener/scheme as `/v2/ws`; Caddy reverse-proxies it unchanged (`https://<relay>/v2/invite`).
+
+Request:
+
+```
+POST /v2/invite
+Authorization: Bearer <existing device token>
+Content-Type: application/json
+
+{"device_name": "phone-ab12", "relay_url": "wss://relay.example.com/v2/ws"}
+```
+
+- Authentication searches all configured rooms by `SHA-256(token)`; the requester need not be
+  online. Missing/malformed/unknown token → `401 {"error":"unauthorized"}`.
+- `device_name` is trimmed and validated (`1..=64` of `[A-Za-z0-9_.-]`, not `relay`, not already
+  present in the room). The room must have `< 32` devices. `relay_url` must be `ws://` or `wss://`
+  ending in `/v2/ws`. Invalid input → `400 {"error":"..."}`. At most 8 pending unclaimed invites
+  per room are allowed; exceeding this returns `429 {"error":"..."}`.
+- Success is `200`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, JSON:
+  `{room_id, relay_url, device_name, devices, token, toml, expires_at}` where `devices` is the
+  sorted full roster, `token` is the new device's plaintext token (returned once, persisted only
+  as a SHA-256 digest), `toml` is a v2 pairing file for the new device, and `expires_at` is the
+  Unix expiry time (`now + 600` seconds). The configuration is persisted atomically with mode
+  `0600` (also when `/admin` is disabled) and applied with `replace_config`; existing device
+  token hashes and active connections are unchanged.
+- Pending invites live in relay memory and expire after 10 minutes. When the new device
+  successfully registers on `/v2/ws`, the pending record is removed and the device becomes a
+  regular member. An expired pending token is rejected at authentication/registration (`401`).
+  A background sweep (about every 10 seconds) removes expired unclaimed devices from the config
+  atomically, never shrinking a room below 2 devices. Restarting the relay loses pending
+  bookkeeping: an unclaimed device already written to the config remains as a regular device
+  until removed via the admin UI or replaced by inviting a fresh name.
+- The client-facing QR payload (`pastespan://invite?data=...`) is generated by desktop clients
+  and embeds the returned pairing TOML, inviter identity, one-time PSK and `expires_at`; the
+  relay never sees the PSK and never logs tokens or response bodies. No error body echoes any
+  token. Admin `devices/add` and `devices/remove` keep their 0.2.0 rotation behavior in 0.3.0.
 
 ## Pairing files
 
@@ -150,7 +204,7 @@ other peers' sessions. The relay cannot read clipboard content, message IDs, or 
 `GET /healthz` returns `200 OK` with JSON:
 
 ```json
-{"status":"ok","service":"pastespan-relay","version":"0.2.0"}
+{"status":"ok","service":"pastespan-relay","version":"0.3.0"}
 ```
 
 It exposes no room, token, connection, or payload information.

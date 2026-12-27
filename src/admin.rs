@@ -15,11 +15,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::config::{
-    constant_time_eq, hash_token, Config, DeviceConfig, RoomConfig, MAX_DEVICES_PER_ROOM,
+    constant_time_eq, hash_token, valid_device_name, write_config_atomic, Config, DeviceConfig,
+    RoomConfig, MAX_DEVICES_PER_ROOM,
 };
 use crate::pair::{self, PairingFile};
 use crate::server::AppState;
@@ -32,16 +32,12 @@ const ADMIN_QRCODE_JS: &str = include_str!("../admin/qrcode.min.js");
 #[derive(Clone)]
 pub struct AdminState {
     token_sha256: Arc<String>,
-    config_path: Arc<PathBuf>,
-    write_lock: Arc<Mutex<()>>,
 }
 
 impl AdminState {
-    pub fn new(admin_token: &str, config_path: PathBuf) -> Self {
+    pub fn new(admin_token: &str) -> Self {
         Self {
             token_sha256: Arc::new(hash_token(admin_token)),
-            config_path: Arc::new(config_path),
-            write_lock: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -256,13 +252,7 @@ fn normalize_device_names(raw: &[String]) -> Result<Vec<String>, AdminError> {
     let mut seen = HashSet::new();
     for entry in raw {
         let name = entry.trim();
-        if name.is_empty()
-            || name.len() > 64
-            || name == "relay"
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
+        if !valid_device_name(name) {
             return Err(AdminError::bad(format!(
                 "设备名无效: {name}（仅允许 1..=64 位 A-Z a-z 0-9 _ . -，且不能为 relay）"
             )));
@@ -277,19 +267,19 @@ fn normalize_device_names(raw: &[String]) -> Result<Vec<String>, AdminError> {
     Ok(names)
 }
 
-fn validate_relay_url(raw: &str) -> Result<String, AdminError> {
+pub(crate) fn validate_relay_url(raw: &str) -> Result<String, &'static str> {
     let url = raw.trim();
     let rest = url
         .strip_prefix("wss://")
         .or_else(|| url.strip_prefix("ws://"))
-        .ok_or_else(|| AdminError::bad("relay_url 必须以 wss:// 或 ws:// 开头"))?;
+        .ok_or("relay_url 必须以 wss:// 或 ws:// 开头")?;
     if url.len() > 512
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
         || rest.len() <= "/v2/ws".len()
         || rest.starts_with('/')
         || !rest.ends_with("/v2/ws")
     {
-        return Err(AdminError::bad("relay_url 必须指向 /v2/ws"));
+        return Err("relay_url 必须指向 /v2/ws");
     }
     Ok(url.to_string())
 }
@@ -345,47 +335,19 @@ fn build_room_bundle(
     Ok((room, bundle))
 }
 
-fn write_config_atomic(path: &PathBuf, config: &Config) -> Result<(), AdminError> {
-    let rendered = toml::to_string_pretty(config)
-        .map_err(|e| AdminError::internal(format!("serialize relay config: {e}")))?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                AdminError::internal(format!("create config directory {}: {e}", parent.display()))
-            })?;
-        }
-    }
-    let mut temp_name = path.as_os_str().to_os_string();
-    temp_name.push(".tmp");
-    let temp_path = PathBuf::from(temp_name);
-    std::fs::write(&temp_path, rendered.as_bytes())
-        .map_err(|e| AdminError::internal(format!("write temporary relay config: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| AdminError::internal(format!("chmod relay config: {e}")))?;
-    }
-    std::fs::rename(&temp_path, path)
-        .map_err(|e| AdminError::internal(format!("replace relay config: {e}")))?;
-    Ok(())
-}
-
 fn mutate_config<R>(
     state: &AppState,
-    admin: &AdminState,
     change: impl FnOnce(&mut Config) -> Result<R, AdminError>,
 ) -> Result<R, AdminError> {
-    let _guard = admin
-        .write_lock
-        .lock()
+    let _guard = state
+        .lock_config_write()
         .map_err(|_| AdminError::internal("config write lock poisoned"))?;
     let mut config = state.config_snapshot();
     let result = change(&mut config)?;
     config
         .validate()
         .map_err(|e| AdminError::bad(format!("配置校验失败: {e}")))?;
-    write_config_atomic(&admin.config_path, &config)?;
+    write_config_atomic(state.config_path(), &config).map_err(AdminError::internal)?;
     state.replace_config(config);
     Ok(result)
 }
@@ -422,10 +384,10 @@ async fn create_room(
     headers: HeaderMap,
     Json(request): Json<CreateRoomRequest>,
 ) -> Result<Response, AdminError> {
-    let admin = require_admin(&state, &headers)?;
-    let relay_url = validate_relay_url(&request.relay_url)?;
+    require_admin(&state, &headers)?;
+    let relay_url = validate_relay_url(&request.relay_url).map_err(AdminError::bad)?;
     let names = normalize_device_names(&request.devices)?;
-    let bundle = mutate_config(&state, &admin, |config| {
+    let bundle = mutate_config(&state, |config| {
         let room_id = pair::random_token(32);
         let (room, bundle) = build_room_bundle(room_id, &relay_url, &names)?;
         config.rooms.push(room);
@@ -440,9 +402,9 @@ async fn rotate_room(
     headers: HeaderMap,
     Json(request): Json<RotateRequest>,
 ) -> Result<Response, AdminError> {
-    let admin = require_admin(&state, &headers)?;
-    let relay_url = validate_relay_url(&request.relay_url)?;
-    let bundle = mutate_config(&state, &admin, |config| {
+    require_admin(&state, &headers)?;
+    let relay_url = validate_relay_url(&request.relay_url).map_err(AdminError::bad)?;
+    let bundle = mutate_config(&state, |config| {
         let index = find_room_pos(config, &room_id)?;
         let names: Vec<String> = config.rooms[index]
             .devices
@@ -462,13 +424,13 @@ async fn add_device(
     headers: HeaderMap,
     Json(request): Json<AddDeviceRequest>,
 ) -> Result<Response, AdminError> {
-    let admin = require_admin(&state, &headers)?;
-    let relay_url = validate_relay_url(&request.relay_url)?;
+    require_admin(&state, &headers)?;
+    let relay_url = validate_relay_url(&request.relay_url).map_err(AdminError::bad)?;
     let added = request.name.trim().to_string();
     if added.is_empty() {
         return Err(AdminError::bad("设备名不能为空"));
     }
-    let bundle = mutate_config(&state, &admin, |config| {
+    let bundle = mutate_config(&state, |config| {
         let index = find_room_pos(config, &room_id)?;
         let mut names: Vec<String> = config.rooms[index]
             .devices
@@ -493,10 +455,10 @@ async fn remove_device(
     headers: HeaderMap,
     Json(request): Json<RemoveDeviceRequest>,
 ) -> Result<Response, AdminError> {
-    let admin = require_admin(&state, &headers)?;
-    let relay_url = validate_relay_url(&request.relay_url)?;
+    require_admin(&state, &headers)?;
+    let relay_url = validate_relay_url(&request.relay_url).map_err(AdminError::bad)?;
     let removed = request.name.trim().to_string();
-    let bundle = mutate_config(&state, &admin, |config| {
+    let bundle = mutate_config(&state, |config| {
         let index = find_room_pos(config, &room_id)?;
         let names: Vec<String> = config.rooms[index]
             .devices
@@ -524,8 +486,8 @@ async fn delete_room(
     headers: HeaderMap,
     Json(_request): Json<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let admin = require_admin(&state, &headers)?;
-    mutate_config(&state, &admin, |config| {
+    require_admin(&state, &headers)?;
+    mutate_config(&state, |config| {
         let index = find_room_pos(config, &room_id)?;
         config.rooms.remove(index);
         Ok(())

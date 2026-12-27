@@ -68,7 +68,11 @@ cd relay
 
 前置条件：一台装有 Docker Compose v2 的主机、该主机名的 DNS 记录，并放行入站 TCP 80/443 和 UDP 443。脚本会把随机管理令牌写入 `.env`（权限 600），构建并启动 relay + Caddy，等待健康检查通过，然后输出管理台 URL 和令牌。Caddy 会自动获取并续期 TLS 证书；只有 Caddy 暴露端口。relay 以 UID 10001 运行，使用只读根文件系统和已丢弃的能力。
 
-打开 `https://relay.example.com/admin`，输入管理令牌，用设备名（例如 `mac,windows,android`）创建房间，然后下载各设备的 `device-<name>.toml`，或扫描/复制其 `pastespan://pair?data=...` 二维码/链接。明文设备令牌只返回一次，只有 SHA-256 摘要会写入挂载卷 `relay_config`；添加/移除设备以及重新生成配对都会轮换该房间的令牌，并立即使旧配对文件失效。Android 直接扫描二维码链接；Windows/macOS 将 TOML 下载到自己的数据目录。
+打开 `https://relay.example.com/admin`，输入管理令牌，用设备名（例如 `mac,windows,android`）创建房间，然后下载各设备的 `device-<name>.toml`，或扫描/复制其 `pastespan://pair?data=...` 二维码/链接。明文设备令牌只返回一次，只有 SHA-256 摘要会写入挂载卷 `relay_config`；0.3.0 中管理台的添加/移除设备以及重新生成配对行为未变，仍会轮换该房间的令牌，并立即使旧配对文件失效。Android 直接扫描二维码链接；Windows/macOS 将 TOML 下载到自己的数据目录。
+
+### 扫码添加设备（`POST /v2/invite`，协议 v3）
+
+新版桌面客户端（macOS/Windows）的 **添加设备** 按钮使用本机设备令牌调用 `POST /v2/invite`（请求体 `{"device_name":"phone-ab12","relay_url":"wss://relay.example.com/v2/ws"}`）。relay 只为新设备生成新令牌，**不轮换现有设备令牌**、不关闭现有连接，并原子持久化配置（`0600`，`/admin` 未启用时也可用）；响应一次返回 `room_id`、`relay_url`、`device_name`、`devices`、`token`、`toml`、`expires_at`（10 分钟有效），带 `Cache-Control: no-store`。同房间最多 8 个 pending 邀请（超出 `429`），非法名字/重名/房间满/非法 `relay_url` 返回 `400`，令牌缺失或未知返回 `401`；所有错误为 `{"error":"..."}` 且不回显令牌。新设备凭新令牌完成 `/v2/ws` 注册后成为正式成员；过期未认领的邀请会在认证/注册时被拒绝（`401`），后台约每 10 秒清理并从配置移除（不会让房间少于 2 台设备）。旧客户端连接不传 `caps=3`，不会收到新 presence 事件 `0x04 CAPS`，仍按旧流程工作，但看不到被邀请的新设备，需升级到支持 v3 的客户端。详见 [`docs/PAIRING.md`](docs/PAIRING.md) 与 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)。
 
 分步指南、备份/故障排查与限制：[`docs/SELFHOST.md`](docs/SELFHOST.md)。
 三步客户端配对指南与更新兼容性保证：[`docs/PAIRING.md`](docs/PAIRING.md)。
@@ -114,7 +118,7 @@ CLI 生成的配置见 [`config/relay.example.toml`](config/relay.example.toml)�
 
 v1 旧版与 v2 路由多设备帧格式、配对文件、在线状态与关闭码见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md)（英文）。
 
-- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.2.0"}`。
+- `GET /healthz` → `200` JSON `{"status":"ok","service":"pastespan-relay","version":"0.3.0"}`。
 - Docker 镜像和 Compose 服务内置 `curl` 健康检查。
 
 ## 测试
@@ -123,7 +127,7 @@ v1 旧版与 v2 路由多设备帧格式、配对文件、在线状态与关闭�
 cargo test --all-targets
 ```
 
-集成测试使用真实进程内 axum 服务器和 `tokio-tungstenite` 客户端，覆盖：健康检查、错误凭证、双向二进制转发、文本拒绝、重复设备、自部署管理台的认证/创建房间/签发配对/令牌轮换/移除设备/删除房间，以及槽位清理、无离线存储、超大帧、限流、心跳清理、配置生成和重载后的令牌撤销。
+集成测试使用真实进程内 axum 服务器和 `tokio-tungstenite` 客户端，覆盖：健康检查、错误凭证、双向二进制转发、文本拒绝、重复设备、自部署管理台的认证/创建房间/签发配对/令牌轮换/移除设备/删除房间、`POST /v2/invite` 鉴权/校验/pending 上限/无管理令牌时的原子持久化、pending 认领与过期 GC、`caps=3` presence（`0x04 CAPS` 先于 `ONLINE`，旧连接永不收到 `0x04`），以及槽位清理、无离线存储、超大帧、限流、心跳清理、配置生成和重载后的令牌撤销。
 
 如果本地没有 `cargo`，可运行 `./scripts/validate.sh`；它会报告缺少 Rust 工具链并以非零状态退出，而不会声称验证通过。随附的 CI 工作流会运行测试和带 `--locked` 的 release 构建。
 

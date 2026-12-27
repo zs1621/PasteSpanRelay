@@ -1,7 +1,11 @@
 use futures_util::{SinkExt, StreamExt};
 use pastespan_relay::config::{hash_token, Config, DeviceConfig, RoomConfig};
+use pastespan_relay::pair::PairingFile;
 use pastespan_relay::server::AppState;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -573,10 +577,8 @@ async fn selfhost_admin_creates_room_issues_pairings_and_rotates_tokens() {
     let addr = listener.local_addr().unwrap();
     let (router, _state) = pastespan_relay::router_with_admin(
         Config::default(),
-        Some(pastespan_relay::AdminState::new(
-            ADMIN_TOKEN,
-            config_path.clone(),
-        )),
+        Some(pastespan_relay::AdminState::new(ADMIN_TOKEN)),
+        config_path.clone(),
     );
     let task = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -728,6 +730,880 @@ async fn selfhost_admin_creates_room_issues_pairings_and_rotates_tokens() {
     let (status, body) = http_request(addr, "GET", "/api/admin/rooms", &auth_headers, None).await;
     assert_eq!(status, 200);
     assert_eq!(body.trim(), "[]");
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Protocol v3: `/v2/invite` self-invite, pending expiry GC, and `caps=3` presence
+// ---------------------------------------------------------------------------
+
+const TOKEN_D: &str = "test-token-device-d-0123456789abcdef";
+const TOKEN_E: &str = "test-token-device-e-0123456789abcdef";
+const V2_TEST_URL: &str = "wss://relay.example.test/v2/ws";
+
+type TestWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+fn device(name: &str, token: &str) -> DeviceConfig {
+    DeviceConfig {
+        name: name.into(),
+        token_sha256: hash_token(token),
+    }
+}
+
+fn invite_config(devices: Vec<DeviceConfig>) -> Config {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        heartbeat_interval_secs: 15,
+        heartbeat_timeout_secs: 45,
+        max_frame_bytes: 4096,
+        max_messages_per_second: 100,
+        rate_burst: 100,
+        max_outbound_queue: 32,
+        rooms: vec![RoomConfig {
+            id: room_id(),
+            devices,
+        }],
+    };
+    config.validate().unwrap();
+    config
+}
+
+async fn start_invite_relay(config: Config) -> (SocketAddr, AppState, JoinHandle<()>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "pastespan-invite-test-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("relay.toml");
+    std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (router, state) = pastespan_relay::router_with_admin(config, None, config_path);
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (addr, state, task, dir)
+}
+
+async fn connect_v2_caps(
+    addr: SocketAddr,
+    token: &str,
+    caps: Option<&str>,
+) -> Result<TestWs, tokio_tungstenite::tungstenite::Error> {
+    let mut url = format!("ws://{addr}/v2/ws?room={}", room_id());
+    if let Some(caps) = caps {
+        url.push_str("&caps=");
+        url.push_str(caps);
+    }
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _response) = tokio_tungstenite::connect_async(request).await?;
+    Ok(ws)
+}
+
+async fn http_request_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some((head, body)) => (head.to_string(), body.to_string()),
+        None => (text.clone(), String::new()),
+    };
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_ascii_lowercase(), body)
+}
+
+async fn post_invite(addr: SocketAddr, token: Option<&str>, body: &str) -> (u16, String, String) {
+    let mut headers: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    let auth_value = token.map(|token| format!("Bearer {token}"));
+    if let Some(value) = auth_value.as_deref() {
+        headers.push(("Authorization", value));
+    }
+    http_request_headers(addr, "POST", "/v2/invite", &headers, Some(body)).await
+}
+
+fn parse_presence_list(frames: &[Vec<u8>]) -> Vec<(u8, String)> {
+    frames
+        .iter()
+        .filter_map(|frame| parse_v2_presence(frame))
+        .collect()
+}
+
+async fn drain_presence(ws: &mut TestWs) -> Vec<(u8, String)> {
+    parse_presence_list(&drain_frames(ws).await)
+}
+
+fn parse_v2_presence_full(frame: &[u8]) -> Option<(String, String, u8, String)> {
+    if frame.len() < 13 || &frame[0..4] != b"PSV2" || frame[4] != 2 || frame[5] != 3 {
+        return None;
+    }
+    let sender_len = u16::from_be_bytes([frame[6], frame[7]]) as usize;
+    if 8 + sender_len > frame.len() {
+        return None;
+    }
+    let sender = String::from_utf8_lossy(&frame[8..8 + sender_len]).into_owned();
+    let mut off = 8 + sender_len;
+    if off + 2 > frame.len() {
+        return None;
+    }
+    let target_len = u16::from_be_bytes([frame[off], frame[off + 1]]) as usize;
+    off += 2;
+    if off + target_len > frame.len() {
+        return None;
+    }
+    let target = String::from_utf8_lossy(&frame[off..off + target_len]).into_owned();
+    off += target_len;
+    let payload = &frame[off..];
+    if payload.is_empty() {
+        return None;
+    }
+    Some((
+        sender,
+        target,
+        payload[0],
+        String::from_utf8_lossy(&payload[1..]).into_owned(),
+    ))
+}
+
+fn config_token_hash(path: &Path, name: &str) -> String {
+    Config::load(path).unwrap().rooms[0]
+        .devices
+        .iter()
+        .find(|device| device.name == name)
+        .map(|device| device.token_sha256.clone())
+        .expect("device present in config")
+}
+
+#[tokio::test]
+async fn invite_requires_valid_device_token() {
+    let config = invite_config(vec![device("alpha", TOKEN_A), device("beta", TOKEN_B)]);
+    let (addr, state, task, dir) = start_invite_relay(config).await;
+    let config_path = dir.join("relay.toml");
+    let request_body = serde_json::json!({
+        "device_name": "phone-1",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+
+    let (status, headers, body) = post_invite(addr, None, &request_body).await;
+    assert_eq!(status, 401);
+    assert!(headers.contains("cache-control: no-store"));
+    assert!(headers.contains("x-content-type-options: nosniff"));
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["error"], "unauthorized");
+    assert!(!body.contains(TOKEN_A));
+
+    for bad_token in [
+        "wrong-token-0123456789abcdef",
+        "short",
+        "another-wrong-token-0123456789",
+    ] {
+        let (status, _, body) = post_invite(addr, Some(bad_token), &request_body).await;
+        assert_eq!(status, 401, "token {bad_token} must be rejected");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["error"], "unauthorized");
+        assert!(!body.contains(bad_token));
+        assert!(!body.contains(TOKEN_A));
+        assert!(!body.contains(TOKEN_B));
+    }
+
+    let (status, _, body) = http_request_headers(
+        addr,
+        "POST",
+        "/v2/invite",
+        &[
+            ("Authorization", "Basic dXNlcjpwYXNz"),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&request_body),
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert!(!body.contains("dXNlcjpwYXNz"));
+
+    assert_eq!(state.pending_invite_count(), 0);
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        2
+    );
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invite_issues_new_device_without_rotating_existing() {
+    let t0: u64 = 1_760_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let config = invite_config(vec![device("alpha", TOKEN_A), device("beta", TOKEN_B)]);
+    let (addr, state, task, dir) = start_invite_relay(config).await;
+    let config_path = dir.join("relay.toml");
+    let clock_handle = clock.clone();
+    state.set_invite_clock(move || clock_handle.load(Ordering::SeqCst));
+
+    let mut alpha = connect_v2_caps(addr, TOKEN_A, None).await.unwrap();
+    let mut beta = connect_v2_caps(addr, TOKEN_B, None).await.unwrap();
+    let _ = drain_frames(&mut alpha).await;
+    let _ = drain_frames(&mut beta).await;
+
+    let request_body = serde_json::json!({
+        "device_name": " phone-1 ",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, headers, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    assert!(headers.contains("cache-control: no-store"));
+    assert!(headers.contains("x-content-type-options: nosniff"));
+    assert!(headers.contains("referrer-policy: no-referrer"));
+
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["room_id"], room_id());
+    assert_eq!(response["relay_url"], V2_TEST_URL);
+    assert_eq!(response["device_name"], "phone-1");
+    assert_eq!(
+        response["devices"],
+        serde_json::json!(["alpha", "beta", "phone-1"])
+    );
+    assert_eq!(response["expires_at"], t0 + 600);
+    let new_token = response["token"].as_str().unwrap().to_string();
+    assert!(new_token.len() >= 32);
+    let toml_text = response["toml"].as_str().unwrap();
+    let parsed: PairingFile = toml::from_str(toml_text).unwrap();
+    assert_eq!(parsed.protocol_version, 2);
+    assert_eq!(parsed.relay_url, V2_TEST_URL);
+    assert_eq!(parsed.room_id, room_id());
+    assert_eq!(parsed.device_name, "phone-1");
+    assert!(parsed.role.is_empty());
+    assert_eq!(parsed.token, new_token);
+    assert_eq!(parsed.devices, vec!["alpha", "beta", "phone-1"]);
+
+    // No admin token was configured, yet the new device is persisted atomically with mode 0600
+    // and existing token digests are untouched.
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 3);
+    let names: Vec<&str> = saved.rooms[0]
+        .devices
+        .iter()
+        .map(|device| device.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["alpha", "beta", "phone-1"]);
+    assert_eq!(
+        config_token_hash(&config_path, "alpha"),
+        hash_token(TOKEN_A)
+    );
+    assert_eq!(config_token_hash(&config_path, "beta"), hash_token(TOKEN_B));
+    assert_eq!(
+        config_token_hash(&config_path, "phone-1"),
+        hash_token(&new_token)
+    );
+    let saved_text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!saved_text.contains(&new_token));
+    assert!(!saved_text.contains(TOKEN_A));
+    assert!(!saved_text.contains(TOKEN_B));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(state.pending_invite_count(), 1);
+
+    // Existing online connections were not closed and still route v2 frames.
+    let frame = v2_frame(2, "alpha", "beta", b"still-connected");
+    alpha
+        .send(Message::Binary(frame.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), beta.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(frame.into()));
+
+    // The new device token authenticates and claims the pending invite.
+    let mut phone = connect_v2_caps(addr, &new_token, Some("3")).await.unwrap();
+    let _ = drain_frames(&mut phone).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.pending_invite_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.pending_invite_count(), 0);
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invite_validation_errors_and_pending_limit() {
+    let t0: u64 = 1_760_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let config = invite_config(vec![device("alpha", TOKEN_A), device("beta", TOKEN_B)]);
+    let (addr, state, task, dir) = start_invite_relay(config).await;
+    let config_path = dir.join("relay.toml");
+    let clock_handle = clock.clone();
+    state.set_invite_clock(move || clock_handle.load(Ordering::SeqCst));
+
+    let invalid_names = vec![
+        "".to_string(),
+        "   ".to_string(),
+        "relay".to_string(),
+        "bad name".to_string(),
+        "bad!".to_string(),
+        "a".repeat(65),
+        "设备".to_string(),
+    ];
+    for name in &invalid_names {
+        let request_body = serde_json::json!({
+            "device_name": name,
+            "relay_url": V2_TEST_URL,
+        })
+        .to_string();
+        let (status, headers, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+        assert_eq!(status, 400, "name {name:?} body {body}");
+        assert!(headers.contains("cache-control: no-store"));
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value["error"].is_string());
+        assert!(!body.contains(TOKEN_A));
+        assert!(!body.contains(TOKEN_B));
+    }
+
+    let duplicate_body = serde_json::json!({
+        "device_name": "alpha",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &duplicate_body).await;
+    assert_eq!(status, 400, "duplicate body {body}");
+    assert!(!body.contains(TOKEN_A));
+
+    for url in [
+        "http://relay.example.test/v2/ws",
+        "wss://relay.example.test",
+        "wss://relay.example.test/v1/ws",
+        "wss://relay.example.test/v2/ws/extra",
+        "wss:///v2/ws",
+        "wss://relay.example.test/v2/ws?x=1",
+        "wss://relay example.test/v2/ws",
+        "",
+    ] {
+        let request_body = serde_json::json!({
+            "device_name": "valid-name",
+            "relay_url": url,
+        })
+        .to_string();
+        let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+        assert_eq!(status, 400, "url {url:?} body {body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value["error"].is_string());
+        assert!(!body.contains(TOKEN_A));
+    }
+
+    for bad_body in [
+        "",
+        "not json",
+        "{}",
+        r#"{"device_name":"valid-name"}"#,
+        r#"{"device_name":"valid-name","relay_url":5}"#,
+    ] {
+        let (status, headers, body) = post_invite(addr, Some(TOKEN_A), bad_body).await;
+        assert_eq!(status, 400, "body {bad_body:?} response {body}");
+        assert!(headers.contains("cache-control: no-store"));
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(value["error"].is_string());
+        assert!(!body.contains(TOKEN_A));
+    }
+
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 2);
+    assert_eq!(state.pending_invite_count(), 0);
+
+    // Up to 8 pending invites per room; the 9th is rejected with 429.
+    let mut issued_tokens = Vec::new();
+    for i in 0..8 {
+        let request_body = serde_json::json!({
+            "device_name": format!("p{i}"),
+            "relay_url": V2_TEST_URL,
+        })
+        .to_string();
+        let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+        assert_eq!(status, 200, "pending invite {i} failed: {body}");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        issued_tokens.push(value["token"].as_str().unwrap().to_string());
+    }
+    assert_eq!(state.pending_invite_count(), 8);
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        10
+    );
+
+    let request_body = serde_json::json!({
+        "device_name": "p8",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, headers, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 429, "9th pending invite should be 429: {body}");
+    assert!(headers.contains("cache-control: no-store"));
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(value["error"].as_str().unwrap().contains("pending"));
+    for token in &issued_tokens {
+        assert!(!body.contains(token));
+    }
+    assert!(!body.contains(TOKEN_A));
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 10);
+    assert!(!saved.rooms[0]
+        .devices
+        .iter()
+        .any(|device| device.name == "p8"));
+    assert_eq!(
+        config_token_hash(&config_path, "alpha"),
+        hash_token(TOKEN_A)
+    );
+    assert_eq!(config_token_hash(&config_path, "beta"), hash_token(TOKEN_B));
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A room already at the 32-device limit rejects invites with 400.
+    let mut devices = Vec::new();
+    for i in 0..32 {
+        let token = format!("test-token-roomfull-{i:02}-0123456789abcdef");
+        devices.push(device(&format!("dev{i:02}"), &token));
+    }
+    let full_config = invite_config(devices);
+    let (addr, _state, task, dir) = start_invite_relay(full_config).await;
+    let full_token = "test-token-roomfull-00-0123456789abcdef";
+    let request_body = serde_json::json!({
+        "device_name": "overflow",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(full_token), &request_body).await;
+    assert_eq!(status, 400, "room-full invite should be 400: {body}");
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(value["error"].as_str().unwrap().contains("full"));
+    assert!(!body.contains(full_token));
+    assert_eq!(
+        Config::load(&dir.join("relay.toml")).unwrap().rooms[0]
+            .devices
+            .len(),
+        32
+    );
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invite_claimed_device_survives_expiry_gc() {
+    let t0: u64 = 1_760_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let config = invite_config(vec![device("alpha", TOKEN_A), device("beta", TOKEN_B)]);
+    let (addr, state, task, dir) = start_invite_relay(config).await;
+    let config_path = dir.join("relay.toml");
+    let clock_handle = clock.clone();
+    state.set_invite_clock(move || clock_handle.load(Ordering::SeqCst));
+
+    let mut alpha = connect_v2_caps(addr, TOKEN_A, Some("3")).await.unwrap();
+    let mut beta = connect_v2_caps(addr, TOKEN_B, Some("3")).await.unwrap();
+    let _ = drain_frames(&mut alpha).await;
+    let _ = drain_frames(&mut beta).await;
+
+    let request_body = serde_json::json!({
+        "device_name": "phone-c",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token = response["token"].as_str().unwrap().to_string();
+    assert_eq!(state.pending_invite_count(), 1);
+
+    let mut phone = connect_v2_caps(addr, &token, Some("3")).await.unwrap();
+    let phone_presence = drain_presence(&mut phone).await;
+    assert_eq!(
+        phone_presence,
+        vec![
+            (0x04, "alpha".to_string()),
+            (1, "alpha".to_string()),
+            (0x04, "beta".to_string()),
+            (1, "beta".to_string()),
+        ]
+    );
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(0x04, "phone-c".to_string()), (1, "phone-c".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut beta).await,
+        vec![(0x04, "phone-c".to_string()), (1, "phone-c".to_string())]
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.pending_invite_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.pending_invite_count(), 0);
+
+    clock.store(t0 + 10_000, Ordering::SeqCst);
+    assert_eq!(state.gc_expired_invites(), 0);
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 3);
+    assert_eq!(
+        config_token_hash(&config_path, "alpha"),
+        hash_token(TOKEN_A)
+    );
+    assert_eq!(config_token_hash(&config_path, "beta"), hash_token(TOKEN_B));
+    assert_eq!(
+        config_token_hash(&config_path, "phone-c"),
+        hash_token(&token)
+    );
+
+    // Claimed device stays connected and routable after the original TTL passed.
+    let frame = v2_frame(2, "phone-c", "alpha", b"claimed-device");
+    phone
+        .send(Message::Binary(frame.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), alpha.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(frame.into()));
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn invite_expired_pending_rejected_and_gc_removes_device() {
+    let t0: u64 = 1_760_000_000;
+    let clock = Arc::new(AtomicU64::new(t0));
+    let config = invite_config(vec![device("alpha", TOKEN_A), device("beta", TOKEN_B)]);
+    let (addr, state, task, dir) = start_invite_relay(config).await;
+    let config_path = dir.join("relay.toml");
+    let clock_handle = clock.clone();
+    state.set_invite_clock(move || clock_handle.load(Ordering::SeqCst));
+
+    // --- A: expired pending token is rejected at WS auth and cleaned immediately. ---
+    let request_body = serde_json::json!({
+        "device_name": "phone-e",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token_e = response["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        3
+    );
+    assert_eq!(state.pending_invite_count(), 1);
+
+    clock.store(t0 + 601, Ordering::SeqCst);
+    let err = connect_v2_caps(addr, &token_e, Some("3"))
+        .await
+        .unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), 401);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        2
+    );
+    assert_eq!(
+        config_token_hash(&config_path, "alpha"),
+        hash_token(TOKEN_A)
+    );
+    assert_eq!(config_token_hash(&config_path, "beta"), hash_token(TOKEN_B));
+    assert_eq!(state.pending_invite_count(), 0);
+
+    // Existing devices still authenticate and route after the expired invite was swept.
+    let mut alpha = connect_v2_caps(addr, TOKEN_A, None).await.unwrap();
+    let mut beta = connect_v2_caps(addr, TOKEN_B, None).await.unwrap();
+    let _ = drain_frames(&mut alpha).await;
+    let _ = drain_frames(&mut beta).await;
+    let alive_frame = v2_frame(2, "alpha", "beta", b"alive");
+    alpha
+        .send(Message::Binary(alive_frame.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), beta.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(alive_frame.into()));
+    alpha.close(None).await.unwrap();
+    beta.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // --- B: background GC sweep removes expired unclaimed device from config. ---
+    clock.store(t0 + 1000, Ordering::SeqCst);
+    let request_body = serde_json::json!({
+        "device_name": "phone-g",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token_g = response["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        3
+    );
+
+    clock.store(t0 + 1601, Ordering::SeqCst);
+    assert_eq!(state.gc_expired_invites(), 1);
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 2);
+    assert!(!saved.rooms[0].devices.iter().any(|d| d.name == "phone-g"));
+    assert_eq!(
+        config_token_hash(&config_path, "alpha"),
+        hash_token(TOKEN_A)
+    );
+    assert_eq!(config_token_hash(&config_path, "beta"), hash_token(TOKEN_B));
+    assert_eq!(state.pending_invite_count(), 0);
+    let err = connect_v2_caps(addr, &token_g, Some("3"))
+        .await
+        .unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => assert_eq!(resp.status(), 401),
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let mut alpha = connect_v2_caps(addr, TOKEN_A, None).await.unwrap();
+    let mut beta = connect_v2_caps(addr, TOKEN_B, None).await.unwrap();
+    let _ = drain_frames(&mut alpha).await;
+    let _ = drain_frames(&mut beta).await;
+    let frame = v2_frame(1, "alpha", "beta", b"still-ok");
+    alpha
+        .send(Message::Binary(frame.clone().into()))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), beta.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, Message::Binary(frame.into()));
+    alpha.close(None).await.unwrap();
+    beta.close(None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // --- C: expired pending token cannot call /v2/invite either. ---
+    clock.store(t0 + 1700, Ordering::SeqCst);
+    let request_body = serde_json::json!({
+        "device_name": "phone-h",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token_h = response["token"].as_str().unwrap().to_string();
+
+    clock.store(t0 + 2301, Ordering::SeqCst);
+    let request_body = serde_json::json!({
+        "device_name": "other",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(&token_h), &request_body).await;
+    assert_eq!(
+        status, 401,
+        "expired invite token must be unauthorized: {body}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["error"], "unauthorized");
+    assert!(!body.contains(&token_h));
+    assert_eq!(state.pending_invite_count(), 0);
+    assert_eq!(
+        Config::load(&config_path).unwrap().rooms[0].devices.len(),
+        2
+    );
+
+    // --- D: fallback guard never drops a room below 2 devices. ---
+    clock.store(t0 + 2400, Ordering::SeqCst);
+    let request_body = serde_json::json!({
+        "device_name": "phone-k",
+        "relay_url": V2_TEST_URL,
+    })
+    .to_string();
+    let (status, _, body) = post_invite(addr, Some(TOKEN_A), &request_body).await;
+    assert_eq!(status, 200, "invite failed: {body}");
+    let response: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let token_k = response["token"].as_str().unwrap().to_string();
+
+    // Simulate the room losing beta so only alpha + phone-k remain (2 devices).
+    let mut only_two = Config::load(&config_path).unwrap();
+    only_two.rooms[0].devices.retain(|d| d.name != "beta");
+    only_two.validate().unwrap();
+    std::fs::write(&config_path, toml::to_string_pretty(&only_two).unwrap()).unwrap();
+    state.replace_config(only_two);
+
+    clock.store(t0 + 3100, Ordering::SeqCst);
+    assert_eq!(state.gc_expired_invites(), 0);
+    let saved = Config::load(&config_path).unwrap();
+    assert_eq!(saved.rooms[0].devices.len(), 2);
+    assert!(saved.rooms[0].devices.iter().any(|d| d.name == "phone-k"));
+    assert_eq!(
+        config_token_hash(&config_path, "phone-k"),
+        hash_token(&token_k)
+    );
+    assert_eq!(state.pending_invite_count(), 1);
+
+    task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn caps_v3_presence_ordering_and_old_clients_never_receive_caps() {
+    let config = invite_config(vec![
+        device("alpha", TOKEN_A),
+        device("beta", TOKEN_B),
+        device("gamma", TOKEN_C),
+        device("delta", TOKEN_D),
+        device("epsilon", TOKEN_E),
+    ]);
+    let (addr, _state, task, dir) = start_invite_relay(config).await;
+
+    let mut alpha = connect_v2_caps(addr, TOKEN_A, Some("3")).await.unwrap();
+    assert!(drain_presence(&mut alpha).await.is_empty());
+
+    // v3 + v3: CAPS(peer) arrives before ONLINE(peer) on both sides.
+    let mut beta = connect_v2_caps(addr, TOKEN_B, Some("3")).await.unwrap();
+    let beta_frames = drain_frames(&mut beta).await;
+    assert_eq!(
+        parse_presence_list(&beta_frames),
+        vec![(0x04, "alpha".to_string()), (1, "alpha".to_string())]
+    );
+    let caps_frame = beta_frames
+        .iter()
+        .find(|frame| parse_v2_presence(frame).map(|(event, _)| event) == Some(0x04))
+        .expect("CAPS frame present");
+    let (sender, target, event, device_name) = parse_v2_presence_full(caps_frame).unwrap();
+    assert_eq!(sender, "relay");
+    assert_eq!(target, "beta");
+    assert_eq!(event, 0x04);
+    assert_eq!(device_name, "alpha");
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(0x04, "beta".to_string()), (1, "beta".to_string())]
+    );
+
+    // Old client (no caps): only legacy ONLINE frames, never 0x04.
+    let mut gamma = connect_v2_caps(addr, TOKEN_C, None).await.unwrap();
+    let gamma_presence = drain_presence(&mut gamma).await;
+    assert_eq!(gamma_presence.len(), 2);
+    assert!(gamma_presence.iter().all(|(event, _)| *event == 1));
+    assert!(gamma_presence.contains(&(1, "alpha".to_string())));
+    assert!(gamma_presence.contains(&(1, "beta".to_string())));
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(1, "gamma".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut beta).await,
+        vec![(1, "gamma".to_string())]
+    );
+
+    // Invalid caps value is treated as 0 (legacy behavior).
+    let mut delta = connect_v2_caps(addr, TOKEN_D, Some("abc")).await.unwrap();
+    let delta_presence = drain_presence(&mut delta).await;
+    assert_eq!(delta_presence.len(), 3);
+    assert!(delta_presence.iter().all(|(event, _)| *event == 1));
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(1, "delta".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut beta).await,
+        vec![(1, "delta".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut gamma).await,
+        vec![(1, "delta".to_string())]
+    );
+
+    // caps=5 (>= 3) is v3: exchanges CAPS with v3 peers only, legacy ONLINE with old peers.
+    let mut epsilon = connect_v2_caps(addr, TOKEN_E, Some("5")).await.unwrap();
+    let epsilon_presence = drain_presence(&mut epsilon).await;
+    assert_eq!(
+        epsilon_presence,
+        vec![
+            (0x04, "alpha".to_string()),
+            (1, "alpha".to_string()),
+            (0x04, "beta".to_string()),
+            (1, "beta".to_string()),
+            (1, "gamma".to_string()),
+            (1, "delta".to_string()),
+        ]
+    );
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(0x04, "epsilon".to_string()), (1, "epsilon".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut beta).await,
+        vec![(0x04, "epsilon".to_string()), (1, "epsilon".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut gamma).await,
+        vec![(1, "epsilon".to_string())]
+    );
+    assert_eq!(
+        drain_presence(&mut delta).await,
+        vec![(1, "epsilon".to_string())]
+    );
+
+    // Disconnect produces only the legacy OFFLINE event (never a CAPS revocation).
+    gamma.close(None).await.unwrap();
+    assert_eq!(
+        drain_presence(&mut alpha).await,
+        vec![(2, "gamma".to_string())]
+    );
+    assert!(drain_presence(&mut gamma).await.is_empty());
 
     task.abort();
     let _ = std::fs::remove_dir_all(&dir);

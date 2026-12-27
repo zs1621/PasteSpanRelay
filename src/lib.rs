@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod config;
+pub mod invite;
 pub mod pair;
 pub mod server;
 
